@@ -9,7 +9,7 @@ description = "通用的 ErisPulse 适配器消息互联模块。十八桥社区
 readme = "README.md"
 requires-python = ">=3.10"
 license = "LGPL-3.0-or-later"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "LICENSE-GPL"]
 authors = [{ name = "The Bridge Eighteen Community" }]
 keywords = ["erispulse", "module", "relay", "unichat", "cross-platform"]
 dependencies = ["ErisPulse>=2.0.0"]
