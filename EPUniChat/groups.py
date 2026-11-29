@@ -30,6 +30,17 @@ DIRECTIONS = ("both", "in", "out")
 
 Membership = Tuple[Optional[str], Optional[Dict[str, Any]], Optional[Dict[str, Any]], str]
 
+_UNSET = object()
+
+
+class IndexConflict(RuntimeError):
+    """会话索引被其它互通组占用，携带可展示给用户的冲突明细。"""
+
+    def __init__(self, gid: str, conflicts: Dict[str, str], message: str):
+        self.gid = str(gid)
+        self.conflicts = dict(conflicts)
+        super().__init__(message)
+
 
 class GroupStore:
     """互通组 CRUD 与成员关系。"""
@@ -38,6 +49,7 @@ class GroupStore:
         self.sdk = sdk
         self.storage = sdk.storage
         self.logger = sdk.logger.get_child("UniChat.Groups")
+        self._last_conflict: Optional[IndexConflict] = None
 
     # ------------------------------------------------------------------ 基础
     @staticmethod
@@ -97,11 +109,18 @@ class GroupStore:
         return self.find_by_keys([session])
 
     def _bind(self, endpoint: Dict[str, Any], gid: str) -> bool:
-        """绑定 endpoint 的全部会话键；遇到其它组的键则拒绝覆盖。"""
+        """绑定 endpoint 的全部会话键；遇到其它组的键则拒绝覆盖。
+
+        冲突键若指向已删除/已无对应成员的组，会先按失效索引清理再重试；
+        仍被有效组占用时返回 False，并把明细放进 ``_last_conflict``。
+        """
+        self._last_conflict = None
+        conflict = self._check_bind(endpoint, gid)
+        if conflict is not None:
+            self._last_conflict = conflict
+            return False
         keys = endpoint_keys(endpoint)
         data = self.session_index()
-        if any(data.get(key) not in (None, gid) for key in keys):
-            return False
         changed = False
         for key in keys:
             if data.get(key) != gid:
@@ -111,14 +130,151 @@ class GroupStore:
             self._set(INDEX_SESSION, data)
         return True
 
+    def _conflicts(
+        self, endpoint: Dict[str, Any], gid: str
+    ) -> Dict[str, str]:
+        """返回 endpoint 的会话键中已被其它组占用的部分：key -> gid。"""
+        keys = endpoint_keys(endpoint)
+        data = self.session_index()
+        return {
+            key: str(data[key])
+            for key in keys
+            if data.get(key) not in (None, gid)
+        }
+
+    def _binding_is_stale(
+        self, key: str, gid: str, group: Any = _UNSET
+    ) -> bool:
+        """索引项 key -> gid 是否已失效。
+
+        失效指组不存在，或组内没有仍处于 active 且包含该键的成员。
+        pending 成员按设计不进入索引，因此指向 pending 的索引同样视为失效。
+        """
+        if group is _UNSET:
+            group = self.get(gid)
+        if not isinstance(group, dict):
+            return True
+        for endpoint in group.get("endpoints", []):
+            if endpoint.get("status") == "active" and key in endpoint_keys(endpoint):
+                return False
+        return True
+
+    def _prune_stale(self, conflicts: Dict[str, str]) -> Dict[str, str]:
+        """清理 conflicts 中已失效的索引项，返回实际删除的 key -> gid。"""
+        if not conflicts:
+            return {}
+        data = self.session_index()
+        removed: Dict[str, str] = {}
+        groups: Dict[str, Any] = {}
+        for key, other in conflicts.items():
+            if other not in groups:
+                groups[other] = self.get(other)
+            if self._binding_is_stale(key, other, groups[other]):
+                data.pop(key, None)
+                removed[key] = other
+        if removed:
+            self._set(INDEX_SESSION, data)
+            detail = "、".join(f"{key}→{gid}" for key, gid in removed.items())
+            self.logger.warning(
+                f"清理失效会话索引 {len(removed)} 条（{detail}），"
+                "对应互通组已删除或成员已失效"
+            )
+        return removed
+
+    def _conflict_message(self, conflicts: Dict[str, str]) -> str:
+        grouped: Dict[str, List[str]] = {}
+        for key, other in conflicts.items():
+            grouped.setdefault(other, []).append(key)
+        parts = []
+        for other, keys in grouped.items():
+            shown = "、".join(keys[:4])
+            if len(keys) > 4:
+                shown += f" 等 {len(keys)} 个键"
+            group = self.get(other)
+            if isinstance(group, dict):
+                name = str(group.get("name") or other)
+                parts.append(f"会话键 {shown} 已被互通组 {other}（{name}）占用")
+            else:
+                parts.append(f"会话键 {shown} 仍指向不存在的组 {other}")
+        if len(parts) > 5:
+            parts = parts[:5] + [f"另有 {len(parts) - 5} 个冲突组"]
+        return (
+            "；".join(parts)
+            + "。请先在该会话执行 /unichat leave，或让管理员清理旧组后重试"
+        )
+
+    def _check_bind(
+        self, endpoint: Dict[str, Any], gid: str
+    ) -> Optional[IndexConflict]:
+        """预检绑定：先清理失效索引，再返回仍无法覆盖的冲突。"""
+        conflicts = self._conflicts(endpoint, gid)
+        if not conflicts:
+            return None
+        removed = self._prune_stale(conflicts)
+        remaining = {
+            key: other for key, other in conflicts.items() if key not in removed
+        }
+        if not remaining:
+            return None
+        return IndexConflict(str(gid), remaining, self._conflict_message(remaining))
+
+    @staticmethod
+    def _failure_reason(exc: Exception) -> str:
+        """把内部异常翻译成可回复给用户的简短原因。"""
+        if isinstance(exc, IndexConflict):
+            return str(exc)
+        text = str(exc).strip()
+        if text.startswith("storage write failed:"):
+            key = text.partition(":")[2].strip()
+            return f"存储写入失败（{key}），请检查存储后端后重试"
+        if not text:
+            return type(exc).__name__
+        if len(text) > 300:
+            text = text[:297] + "..."
+        return f"{type(exc).__name__}：{text}"
+
+    def repair_indexes(self) -> int:
+        """清理失效的组索引与会话索引，返回删除的条目数（幂等）。"""
+        removed = 0
+
+        gids = self.gids()
+        valid = [gid for gid in gids if self.get(gid)]
+        if valid != gids:
+            removed += len(gids) - len(valid)
+            self._set(INDEX_GROUPS, valid)
+
+        data = self.session_index()
+        groups: Dict[str, Any] = {}
+        stale: Dict[str, str] = {}
+        for key, gid in list(data.items()):
+            key, gid = str(key), str(gid)
+            if gid not in groups:
+                groups[gid] = self.get(gid)
+            if self._binding_is_stale(key, gid, groups[gid]):
+                data.pop(key, None)
+                stale[key] = gid
+        if stale:
+            self._set(INDEX_SESSION, data)
+            removed += len(stale)
+            detail = "、".join(f"{key}→{gid}" for key, gid in stale.items())
+            self.logger.warning(
+                f"清理失效会话索引 {len(stale)} 条（{detail}），"
+                "对应互通组已删除或成员已失效"
+            )
+        return removed
+
     def migrate_indexes(self) -> None:
         """为旧版数据补齐稳定会话键（幂等，可在每次 on_load 调用）。"""
         try:
+            self.repair_indexes()
             for group in self.all():
                 gid = str(group.get("gid"))
                 for endpoint in group.get("endpoints", []):
                     if endpoint.get("status") == "active":
-                        self._bind(endpoint, gid)
+                        if not self._bind(endpoint, gid):
+                            self.logger.warning(
+                                f"组 {gid} 会话索引迁移失败：{self._last_conflict}"
+                            )
         except Exception as exc:
             self.logger.warning(f"迁移会话索引失败: {exc}")
 
@@ -248,6 +404,11 @@ class GroupStore:
         owner: Dict[str, Any],
         max_groups: int = 20,
     ) -> Tuple[Optional[Dict[str, Any]], str]:
+        try:
+            # 先清理历史遗留的失效索引，避免它们占用组数上限。
+            self.repair_indexes()
+        except Exception as exc:
+            self.logger.warning(f"创建前清理索引失败: {exc}")
         limit = max(1, int(max_groups or 20))
         if len(self.gids()) >= limit:
             return None, f"互通组数量已达上限（{limit}）"
@@ -264,14 +425,18 @@ class GroupStore:
             "endpoints": [self._endpoint(endpoint, owner, "active")],
         }
         try:
+            conflict = self._check_bind(group["endpoints"][0], gid)
+            if conflict is not None:
+                self.logger.error(f"创建互通组失败：{conflict}")
+                return None, str(conflict)
             with self.storage.transaction():
                 self.save(group)
                 self._add_gid(gid)
                 if not self._bind(group["endpoints"][0], gid):
-                    raise RuntimeError("会话索引冲突")
+                    raise self._last_conflict or RuntimeError("会话索引冲突")
         except Exception as exc:
             self.logger.error(f"创建互通组失败: {exc}")
-            return None, "创建失败，请查看日志"
+            return None, self._failure_reason(exc)
         return group, ""
 
     def join(
@@ -294,17 +459,21 @@ class GroupStore:
 
         status = "pending" if require_approve else "active"
         entry = self._endpoint(endpoint, by, status)
-        endpoints = list(group.get("endpoints", []))
-        endpoints.append(entry)
-        group["endpoints"] = endpoints
+        group = dict(group)
+        group["endpoints"] = list(group.get("endpoints", [])) + [entry]
         try:
+            if status == "active":
+                conflict = self._check_bind(entry, str(gid))
+                if conflict is not None:
+                    self.logger.error(f"加入互通组失败：{conflict}")
+                    return None, str(conflict)
             with self.storage.transaction():
                 self.save(group)
                 if status == "active" and not self._bind(entry, str(gid)):
-                    raise RuntimeError("会话索引冲突")
+                    raise self._last_conflict or RuntimeError("会话索引冲突")
         except Exception as exc:
             self.logger.error(f"加入互通组失败: {exc}")
-            return None, "加入失败，请查看日志"
+            return None, self._failure_reason(exc)
         return group, status
 
     @staticmethod
@@ -319,6 +488,10 @@ class GroupStore:
         group = self.get(gid)
         if not group:
             return None, "组不存在"
+        group = dict(group)
+        group["endpoints"] = [
+            dict(ep) for ep in group.get("endpoints", [])
+        ]
         pending = self.pending(group)
         if index < 1 or index > len(pending):
             return None, f"序号无效（当前待审批 {len(pending)} 个）"
@@ -331,19 +504,27 @@ class GroupStore:
 
         endpoint["status"] = "active"
         try:
+            conflict = self._check_bind(endpoint, str(gid))
+            if conflict is not None:
+                self.logger.error(f"审批互通组失败：{conflict}")
+                return None, str(conflict)
             with self.storage.transaction():
                 self.save(group)
                 if not self._bind(endpoint, str(gid)):
-                    raise RuntimeError("会话索引冲突")
+                    raise self._last_conflict or RuntimeError("会话索引冲突")
         except Exception as exc:
             self.logger.error(f"审批互通组失败: {exc}")
-            return None, "审批失败，请查看日志"
+            return None, self._failure_reason(exc)
         return group, ""
 
     def deny(self, gid: str, index: int) -> Tuple[Optional[Dict[str, Any]], str]:
         group = self.get(gid)
         if not group:
             return None, "组不存在"
+        group = dict(group)
+        group["endpoints"] = [
+            dict(ep) for ep in group.get("endpoints", [])
+        ]
         pending = self.pending(group)
         if index < 1 or index > len(pending):
             return None, f"序号无效（当前待审批 {len(pending)} 个）"
@@ -357,7 +538,7 @@ class GroupStore:
                 self._unbind(endpoint, str(gid))
         except Exception as exc:
             self.logger.error(f"拒绝审批失败: {exc}")
-            return None, "操作失败，请查看日志"
+            return None, self._failure_reason(exc)
         return group, ""
 
     def leave(self, keys: Iterable[str]) -> Optional[str]:

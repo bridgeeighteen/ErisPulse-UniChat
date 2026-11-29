@@ -163,6 +163,72 @@ class GroupStoreTests(unittest.TestCase):
         self.store.migrate_indexes()
         self.assertEqual(self.store.find_by_keys(["qq:1"]), group["gid"])
 
+    def test_create_conflict_reports_group_and_session_key(self):
+        first = self.create("qq:1")
+
+        group, error = self.store.create(
+            "duplicate", endpoint("qq:1", target="1"), owner("qq:u2")
+        )
+
+        self.assertIsNone(group)
+        self.assertNotIn("查看日志", error)
+        self.assertIn(first["gid"], error)
+        self.assertIn("qq:1", error)
+        self.assertIn("互通组", error)
+
+    def test_create_repairs_orphan_session_index(self):
+        self.sdk.storage.set("unichat:index:session", {"qq:9": "999999"})
+
+        group, error = self.store.create(
+            "recovered", endpoint("qq:9", target="9"), owner()
+        )
+
+        self.assertEqual(error, "")
+        self.assertIsNotNone(group)
+        self.assertEqual(self.store.find_by_keys(["qq:9"]), group["gid"])
+        self.assertNotIn("999999", self.store.session_index().values())
+
+    def test_create_repairs_index_pointing_to_group_without_endpoint(self):
+        first = self.create("qq:1")
+        index = self.store.session_index()
+        index["qq:2"] = first["gid"]
+        self.sdk.storage.set("unichat:index:session", index)
+
+        group, error = self.store.create(
+            "recovered", endpoint("qq:2", target="2"), owner("qq:u2")
+        )
+
+        self.assertEqual(error, "")
+        self.assertIsNotNone(group)
+        self.assertEqual(self.store.find_by_keys(["qq:2"]), group["gid"])
+
+    def test_repair_indexes_removes_missing_group_entries(self):
+        self.sdk.storage.set(
+            "unichat:index:groups", ["123456", "missing"]
+        )
+        self.sdk.storage.set(
+            "unichat:index:session", {"qq:1": "missing", "qq:2": "123456"}
+        )
+
+        removed = self.store.repair_indexes()
+
+        self.assertGreaterEqual(removed, 3)
+        self.assertEqual(self.store.gids(), [])
+        self.assertEqual(self.store.session_index(), {})
+
+    def test_create_ignores_stale_group_index_for_limit(self):
+        self.sdk.storage.set(
+            "unichat:index:groups", ["000001", "000002", "000003"]
+        )
+
+        group, error = self.store.create(
+            "first", endpoint("qq:1", target="1"), owner(), max_groups=1
+        )
+
+        self.assertEqual(error, "")
+        self.assertIsNotNone(group)
+        self.assertEqual(self.store.gids(), [group["gid"]])
+
 
 if __name__ == "__main__":
     unittest.main()

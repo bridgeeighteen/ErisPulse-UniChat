@@ -10,6 +10,7 @@ from ErisPulse.Core.Event import Event, command, message, notice
 
 from . import config as config_mod
 from . import dashboard
+from .compat import ensure_module_reload
 from .config import UniChatConfig
 from .groups import DIRECTIONS, GroupStore
 from .identity import default_resolver, identity_key
@@ -91,6 +92,9 @@ class Main(BaseModule):
     # ------------------------------------------------------------ 生命周期
     async def on_load(self, event: dict):
         self.started_at = time.time()
+        # 旧版框架（2.10.0 - 2.10.2）未把 SDK 回绑到 ModuleManager，
+        # 会让 sdk.module.reload("UniChat") 恒返回 False。这里做一次性修补。
+        ensure_module_reload(self.sdk, self.logger)
         self.store.migrate_indexes()
         self._register_commands()
         self._register_events()
@@ -125,7 +129,10 @@ class Main(BaseModule):
                 await self._dispatch_command(event)
             except Exception as exc:
                 self.logger.error(f"命令执行失败: {exc}", exc_info=True)
-                await event.reply("执行失败，请查看日志")
+                reason = str(exc).strip() or type(exc).__name__
+                if len(reason) > 300:
+                    reason = reason[:297] + "..."
+                await event.reply(f"执行失败：{reason}")
 
     def _register_events(self):
         @message.on_message(priority=0)
