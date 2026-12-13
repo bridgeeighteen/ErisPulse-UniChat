@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-__all__ = ["Main"]
+__version__ = "0.9.0"
+
+__all__ = ["Main", "__version__"]
 
 
 def __getattr__(name: str):

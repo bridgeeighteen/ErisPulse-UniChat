@@ -8,6 +8,7 @@ from typing import Any
 from ErisPulse.Core.Bases import BaseModule
 from ErisPulse.Core.Event import Event, command, message, notice
 
+from . import __version__
 from . import config as config_mod
 from . import dashboard
 from .authority import Action, Authority
@@ -21,7 +22,7 @@ from .transport import Transport
 
 MODULE_NAME = "UniChat"
 API_NS = "UniChat"
-VERSION = "0.9.0"
+VERSION = __version__
 
 
 class Main(BaseModule):
