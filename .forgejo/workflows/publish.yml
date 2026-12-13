@@ -1,0 +1,59 @@
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+
+run-name: Publish ${{ forgejo.ref_name }} to PyPI
+
+# Serialize releases instead of cancelling an upload that is already running.
+concurrency:
+  group: pypi-publish
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    name: Build and publish
+    runs-on: codeberg-small
+    timeout-minutes: 5
+
+    steps:
+      - name: Check out the release tag
+        uses: https://code.forgejo.org/actions/checkout@v4
+        with:
+          # The PyPI token is only passed to the last step; keep the Forgejo
+          # token out of the workspace as well.
+          persist-credentials: false
+
+      # Keep the release tag and UniChat.__version__ in sync, so that a
+      # release can never upload a version different from the tag it is named after.
+      - name: Verify release tag matches package version
+        run: |
+          set -eu
+          tag="${FORGEJO_REF_NAME:-$GITHUB_REF_NAME}"
+          tag_version="${tag#v}"
+          package_version="$(python3 -c 'import UniChat; print(UniChat.__version__)')"
+          if [ "$tag_version" != "$package_version" ]; then
+            echo "Release tag '$tag' does not match UniChat.__version__ '$package_version'." >&2
+            exit 1
+          fi
+          echo "Building version $package_version"
+
+      - name: Build distribution
+        run: |
+          set -eu
+          python3 -m venv .venv
+          . .venv/bin/activate
+          python -m pip install --upgrade pip
+          python -m pip install --upgrade build twine
+          python -m build
+          python -m twine check dist/*
+
+      - name: Publish to PyPI
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          set -eu
+          . .venv/bin/activate
+          python -m twine upload --non-interactive dist/*
