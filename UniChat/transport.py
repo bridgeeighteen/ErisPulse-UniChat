@@ -26,12 +26,17 @@ class Target:
     account_id: str = ""
 
     @classmethod
-    def from_endpoint(cls, endpoint: Dict[str, Any]) -> "Target":
+    def from_endpoint(cls, endpoint: Any) -> "Target":
+        def value(name: str, default: Any = "") -> Any:
+            if isinstance(endpoint, dict):
+                return endpoint.get(name, default)
+            return getattr(endpoint, name, default)
+
         return cls(
-            platform=str(endpoint.get("platform") or ""),
-            detail_type=str(endpoint.get("detail_type") or "group"),
-            target_id=str(endpoint.get("target_id") or ""),
-            account_id=str(endpoint.get("account_id") or ""),
+            platform=str(value("platform") or ""),
+            detail_type=str(value("detail_type") or "group"),
+            target_id=str(value("target_id") or ""),
+            account_id=str(value("account_id") or ""),
         )
 
 

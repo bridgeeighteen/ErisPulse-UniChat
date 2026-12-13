@@ -159,24 +159,21 @@ async def api_groups(host, request):
         return _unauthorized()
     groups = []
     for group in host.store.all():
-        endpoints = group.get("endpoints", [])
         groups.append(
             {
-                "gid": group.get("gid"),
-                "name": group.get("name"),
-                "direction": group.get("direction", "both"),
-                "enabled": bool(group.get("enabled", True)),
-                "pending": len(
-                    [ep for ep in endpoints if ep.get("status") == "pending"]
-                ),
+                "gid": group.gid,
+                "name": group.name,
+                "direction": group.direction,
+                "enabled": group.enabled,
+                "pending": len(group.pending_endpoints),
                 "endpoints": [
                     {
-                        "label": ep.get("label"),
-                        "platform": ep.get("platform"),
-                        "target_id": ep.get("target_id"),
-                        "status": ep.get("status"),
+                        "label": endpoint.label,
+                        "platform": endpoint.platform,
+                        "target_id": endpoint.target_id,
+                        "status": endpoint.status,
                     }
-                    for ep in endpoints
+                    for endpoint in group.endpoints
                 ],
             }
         )
@@ -215,13 +212,18 @@ async def api_toggle(host, request):
     gid = str(data.get("gid") or "")
     if not isinstance(data.get("enabled"), bool):
         return {"error": "bad_request", "message": "enabled 必须是 bool"}, 400
-    group = host.store.toggle(gid, data["enabled"])
-    if not group:
+    outcome = host.store.toggle(gid, data["enabled"])
+    if outcome.status == "not_found":
         return {"error": "not_found", "message": "组不存在"}, 404
+    if outcome.status != "updated" or outcome.group is None:
+        return {
+            "error": "bad_request",
+            "message": outcome.detail or outcome.status,
+        }, 400
     return {
         "ok": True,
         "gid": gid,
-        "enabled": bool(group.get("enabled", True)),
+        "enabled": outcome.group.enabled,
     }
 
 
@@ -236,9 +238,12 @@ async def api_approve(host, request):
         index = int(data.get("index") or 0)
     except (TypeError, ValueError):
         index = 0
-    group, error = host.store.approve(gid, index)
-    if not group:
-        return {"error": "bad_request", "message": error}, 400
+    outcome = host.store.approve(gid, index)
+    if outcome.status != "active":
+        return {
+            "error": "bad_request",
+            "message": outcome.detail or outcome.status,
+        }, 400
     return {"ok": True, "gid": gid}
 
 
@@ -247,8 +252,14 @@ async def api_delete(host, request):
         return _unauthorized()
     data = await _body(request)
     gid = str(data.get("gid") or "")
-    if not host.store.delete(gid):
+    outcome = host.store.delete(gid)
+    if outcome.status == "not_found":
         return {"error": "not_found", "message": "组不存在"}, 404
+    if outcome.status != "deleted":
+        return {
+            "error": "bad_request",
+            "message": outcome.detail or outcome.status,
+        }, 400
     host.relay.forget_group(gid)
     return {"ok": True, "gid": gid}
 

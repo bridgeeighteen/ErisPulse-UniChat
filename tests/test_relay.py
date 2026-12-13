@@ -1,9 +1,11 @@
+import copy
 import unittest
 from contextlib import contextmanager
 
 from UniChat.groups import GroupStore
-from UniChat.identity import IdentityResolver
-from UniChat.relay import Relay
+from UniChat.identity import Identity, IdentityResolver
+from UniChat.relay import EventKind, Relay
+from UniChat.session import Conversation
 from UniChat.transport import Delivery, EditResult, RecallResult
 
 
@@ -24,7 +26,12 @@ class FakeStorage:
 
     @contextmanager
     def transaction(self):
-        yield
+        snapshot = copy.deepcopy(self.data)
+        try:
+            yield
+        except Exception:
+            self.data = snapshot
+            raise
 
 
 class FakeLogger:
@@ -115,30 +122,41 @@ class FakeTransport:
         return EditResult(False, None)
 
 
-def endpoint(session, target, account="bot1"):
-    return {
-        "session": session,
-        "session_keys": [session],
-        "platform": "qq",
-        "display_platform": "qq",
-        "detail_type": "group",
-        "receive_type": "group",
-        "target_id": target,
-        "account_id": account,
-        "label": f"qq:{target}",
-    }
+def conversation(platform="qq", target="1", account="bot1", user_id="u1"):
+    return Conversation(
+        source_platform=platform,
+        display_platform=platform,
+        receive_type="group",
+        send_type="group",
+        target_id=str(target),
+        account_id=account,
+        source_user_id=user_id,
+        display_user_id=user_id,
+        nickname=user_id,
+        detail_type="group",
+    )
+
+
+def identity(uid=""):
+    return Identity(uid=uid, nickname=uid or "user")
 
 
 class RelayTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.sdk = FakeSdk()
         self.store = GroupStore(self.sdk)
-        self.group, _ = self.store.create(
-            "g", endpoint("qq:1", "1", "bot1"), {"key": "qq:u1"}
+        outcome = self.store.create(
+            "g", conversation("qq", "1", "bot1"), identity("qq:u1")
         )
-        self.store.join(
-            self.group["gid"], endpoint("qq:2", "2", "bot2"), {"key": "qq:u2"}, False
+        self.assertEqual(outcome.status, "created", outcome.detail)
+        self.group = outcome.group
+        joined = self.store.join(
+            self.group.gid,
+            conversation("qq", "2", "bot2", "u2"),
+            identity("qq:u2"),
+            False,
         )
+        self.assertEqual(joined.status, "active", joined.detail)
         self.cfg = {
             "enabled": True,
             "rate_limit": 30,
@@ -207,7 +225,7 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_disabled_group_skips_recall(self):
         await self.relay.process(self.message(), self.store)
-        self.store.toggle(self.group["gid"], False)
+        self.store.toggle(self.group.gid, False)
         notice = FakeEvent(
             platform="qq",
             detail_type="group_message_delete",
@@ -216,6 +234,86 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         )
         await self.relay.sync_recall(notice, self.store)
         self.assertEqual(self.transport.recalled, [])
+
+    def test_classify_recall_and_edit_notices(self):
+        recall = FakeEvent(
+            platform="qq",
+            detail_type="group_message_delete",
+            group_id="1",
+            message_id="src-1",
+        )
+        self.assertIs(Relay.classify(recall), EventKind.RECALL)
+
+        edit = FakeEvent(
+            platform="matrix",
+            detail_type="room_message",
+            group_id="room",
+            message_id="src-1",
+            matrix_edit=True,
+        )
+        self.assertIs(Relay.classify(edit), EventKind.EDIT)
+
+        generic_edit = FakeEvent(
+            platform="qq",
+            detail_type="group_message_edit",
+            group_id="1",
+            message_id="src-1",
+        )
+        self.assertIs(Relay.classify(generic_edit), EventKind.EDIT)
+
+        message = self.message()
+        self.assertIs(Relay.classify(message), EventKind.MESSAGE)
+
+    async def test_matrix_edit_notice_reaches_sync_edit(self):
+        await self.relay.process(self.message(), self.store)
+        notice = FakeEvent(
+            platform="qq",
+            detail_type="message_metadata",
+            group_id="1",
+            message_id="src-1",
+            alt_message="edited",
+            matrix_edit=True,
+        )
+        self.assertIs(Relay.classify(notice), EventKind.EDIT)
+        result = await self.relay.process(notice, self.store)
+        self.assertFalse(result)
+        self.assertEqual(len(self.transport.edited), 1)
+        self.assertEqual(self.transport.edited[0][1], "edited")
+
+    async def test_msgmap_does_not_mix_source_platforms(self):
+        solo = self.store.create(
+            "solo", conversation("qq", "10", "bot1", "u10"), identity("qq:u10")
+        )
+        self.assertEqual(solo.status, "created", solo.detail)
+        joined = self.store.join(
+            solo.group.gid,
+            conversation("telegram", "T10", "tgbot", "tg-u10"),
+            identity("tg:u10"),
+            False,
+        )
+        self.assertEqual(joined.status, "active", joined.detail)
+
+        qq_message = self.message(group_id="10", user_id="u10", message_id="same")
+        tg_message = self.message(
+            platform="telegram",
+            group_id="T10",
+            user_id="tg-u10",
+            message_id="same",
+        )
+        self.assertTrue(await self.relay.process(qq_message, self.store))
+        self.assertTrue(await self.relay.process(tg_message, self.store))
+        self.assertEqual(len(self.transport.sent), 2)
+
+        recall = FakeEvent(
+            platform="qq",
+            detail_type="group_message_delete",
+            group_id="10",
+            message_id="same",
+        )
+        await self.relay.sync_recall(recall, self.store)
+
+        self.assertEqual(len(self.transport.recalled), 1)
+        self.assertEqual(self.transport.recalled[0].platform, "telegram")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 import unittest
 
+from UniChat.groups import Endpoint
 from UniChat.transport import Delivery, Target, Transport
 
 
@@ -66,6 +67,21 @@ class FakeSdk:
 
 
 class TransportTests(unittest.IsolatedAsyncioTestCase):
+    def test_target_from_endpoint_record(self):
+        endpoint = Endpoint.from_dict(
+            {
+                "platform": "qq",
+                "detail_type": "group",
+                "target_id": "42",
+                "account_id": "bot2",
+            }
+        )
+        target = Target.from_endpoint(endpoint)
+        self.assertEqual(target.platform, "qq")
+        self.assertEqual(target.detail_type, "group")
+        self.assertEqual(target.target_id, "42")
+        self.assertEqual(target.account_id, "bot2")
+
     async def test_send_uses_target_account(self):
         adapter = FakeAdapter()
         transport = Transport(FakeSdk(adapter))

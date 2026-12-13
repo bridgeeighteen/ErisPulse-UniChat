@@ -8,17 +8,20 @@
 - ``unichat:global``：全局总开关
 - ``unichat:admins``：模块管理员身份键列表
 
-会话键使用 ``session.Conversation`` 生成的稳定键，并保留旧键别名。
-索引一致性、唯一归属、审批状态和事务全部收在本模块内。
+对外接口以 ``Conversation`` / ``Identity`` 和 ``Group`` / ``Endpoint``
+记录为中心；JSON 字典只在 storage seam 出现。索引一致性、唯一归属、
+审批状态和事务全部收在本模块内。
 """
 
 from __future__ import annotations
 
 import secrets
 import time
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from dataclasses import dataclass, field, replace
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
-from .session import endpoint_keys, endpoint_matches
+from .identity import Identity, identity_key
+from .session import Conversation, endpoint_keys
 
 GROUP_KEY = "unichat:groups:{gid}"
 INDEX_GROUPS = "unichat:index:groups"
@@ -27,8 +30,6 @@ KEY_GLOBAL = "unichat:global"
 KEY_ADMINS = "unichat:admins"
 
 DIRECTIONS = ("both", "in", "out")
-
-Membership = Tuple[Optional[str], Optional[Dict[str, Any]], Optional[Dict[str, Any]], str]
 
 _UNSET = object()
 
@@ -42,14 +43,293 @@ class IndexConflict(RuntimeError):
         super().__init__(message)
 
 
+@dataclass(frozen=True)
+class Owner:
+    """Group 创建者 / Endpoint 申请者的身份快照。"""
+
+    key: str = ""
+    uid: str = ""
+    platform: str = ""
+    user_id: str = ""
+    nickname: str = ""
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "Owner":
+        if isinstance(data, cls):
+            return data
+        if not isinstance(data, dict):
+            return cls()
+        return cls(
+            key=str(data.get("key") or ""),
+            uid=str(data.get("uid") or ""),
+            platform=str(data.get("platform") or ""),
+            user_id=str(data.get("user_id") or ""),
+            nickname=str(data.get("nickname") or ""),
+        )
+
+    @classmethod
+    def from_identity(
+        cls, conversation: Conversation, identity: Identity
+    ) -> "Owner":
+        return cls(
+            key=identity_key(
+                conversation.source_platform,
+                conversation.source_user_id,
+                identity.uid,
+            ),
+            uid=str(identity.uid or ""),
+            platform=conversation.source_platform,
+            user_id=conversation.source_user_id,
+            nickname=str(identity.nickname or conversation.nickname or ""),
+        )
+
+    def to_dict(self) -> Dict[str, str]:
+        return {
+            "key": self.key,
+            "uid": self.uid,
+            "platform": self.platform,
+            "user_id": self.user_id,
+            "nickname": self.nickname,
+        }
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    """互通组中的一个成员会话。"""
+
+    stable_key: str
+    session_keys: Tuple[str, ...]
+    platform: str
+    display_platform: str
+    detail_type: str
+    receive_type: str
+    target_id: str
+    account_id: str
+    label: str
+    direction: str
+    status: str
+    added_at: int = 0
+    by: Owner = field(default_factory=Owner)
+
+    @classmethod
+    def from_conversation(
+        cls,
+        conversation: Conversation,
+        identity: Identity,
+        status: str,
+        direction: str = "",
+    ) -> "Endpoint":
+        return cls(
+            stable_key=conversation.stable_key,
+            session_keys=tuple(conversation.session_keys),
+            platform=conversation.source_platform,
+            display_platform=conversation.display_platform,
+            detail_type=conversation.send_type or conversation.receive_type,
+            receive_type=conversation.receive_type,
+            target_id=conversation.target_id,
+            account_id=conversation.account_id,
+            label=f"{conversation.source_platform}:{conversation.target_id}",
+            direction=direction,
+            status=status,
+            added_at=int(time.time()),
+            by=Owner.from_identity(conversation, identity),
+        )
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "Endpoint":
+        if isinstance(data, cls):
+            return data
+        if not isinstance(data, dict):
+            data = {}
+        platform = str(data.get("platform") or "")
+        target_id = str(data.get("target_id") or "")
+        stable = (
+            f"{platform}:{target_id}"
+            if platform and target_id
+            else str(data.get("session") or "")
+        )
+        return cls(
+            stable_key=stable,
+            session_keys=tuple(endpoint_keys(data)),
+            platform=platform,
+            display_platform=str(data.get("display_platform") or platform),
+            detail_type=str(data.get("detail_type") or "group"),
+            receive_type=str(
+                data.get("receive_type") or data.get("detail_type") or ""
+            ),
+            target_id=target_id,
+            account_id=str(data.get("account_id") or ""),
+            label=str(
+                data.get("label")
+                or (f"{platform}:{target_id}" if platform and target_id else "")
+            ),
+            direction=str(data.get("direction") or ""),
+            status=str(data.get("status") or "active"),
+            added_at=int(data.get("added_at") or 0),
+            by=Owner.from_dict(data.get("by")),
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "session": self.stable_key,
+            "session_keys": list(self.session_keys),
+            "platform": self.platform,
+            "display_platform": self.display_platform,
+            "detail_type": self.detail_type,
+            "receive_type": self.receive_type,
+            "target_id": self.target_id,
+            "account_id": self.account_id,
+            "label": self.label,
+            "direction": self.direction,
+            "status": self.status,
+            "added_at": self.added_at,
+            "by": self.by.to_dict(),
+        }
+
+    def matches(self, keys: Iterable[str]) -> bool:
+        wanted = {str(key) for key in keys if key}
+        return bool(wanted.intersection(self.session_keys))
+
+    @property
+    def is_active(self) -> bool:
+        return self.status == "active"
+
+    @property
+    def is_pending(self) -> bool:
+        return self.status == "pending"
+
+
+@dataclass(frozen=True)
+class Group:
+    """一个互通组及其全部 Endpoint。"""
+
+    gid: str
+    name: str
+    owner: Owner
+    created_at: int
+    enabled: bool
+    direction: str
+    endpoints: Tuple[Endpoint, ...]
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "Group":
+        if isinstance(data, cls):
+            return data
+        if not isinstance(data, dict):
+            raise ValueError("group must be a dict")
+        endpoints = tuple(
+            item if isinstance(item, Endpoint) else Endpoint.from_dict(item)
+            for item in (data.get("endpoints") or [])
+            if isinstance(item, (dict, Endpoint))
+        )
+        gid = str(data.get("gid") or "")
+        return cls(
+            gid=gid,
+            name=str(data.get("name") or gid),
+            owner=Owner.from_dict(data.get("owner")),
+            created_at=int(data.get("created_at") or 0),
+            enabled=bool(data.get("enabled", True)),
+            direction=str(data.get("direction") or "both"),
+            endpoints=endpoints,
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "gid": self.gid,
+            "name": self.name,
+            "owner": self.owner.to_dict(),
+            "created_at": self.created_at,
+            "enabled": self.enabled,
+            "direction": self.direction,
+            "endpoints": [endpoint.to_dict() for endpoint in self.endpoints],
+        }
+
+    @property
+    def active_endpoints(self) -> Tuple[Endpoint, ...]:
+        return tuple(endpoint for endpoint in self.endpoints if endpoint.is_active)
+
+    @property
+    def pending_endpoints(self) -> Tuple[Endpoint, ...]:
+        return tuple(endpoint for endpoint in self.endpoints if endpoint.is_pending)
+
+    def endpoint_for(self, keys: Iterable[str]) -> Optional[Endpoint]:
+        matches = [
+            endpoint for endpoint in self.endpoints if endpoint.matches(keys)
+        ]
+        for endpoint in matches:
+            if endpoint.is_active:
+                return endpoint
+        return matches[0] if matches else None
+
+    def direction_for(self, endpoint: Optional[Endpoint]) -> str:
+        direction = str(
+            (endpoint.direction if endpoint else "")
+            or self.direction
+            or "both"
+        ).lower()
+        return direction if direction in DIRECTIONS else "both"
+
+    def with_endpoints(self, endpoints: Iterable[Endpoint]) -> "Group":
+        return replace(self, endpoints=tuple(endpoints))
+
+
+@dataclass(frozen=True)
+class Membership:
+    """某个 Conversation 在当前 Group 中的成员关系。"""
+
+    group: Optional[Group] = None
+    endpoint: Optional[Endpoint] = None
+    status: str = "none"
+
+    @property
+    def gid(self) -> str:
+        return self.group.gid if self.group else ""
+
+    @property
+    def active(self) -> bool:
+        return self.status == "active"
+
+    @property
+    def pending(self) -> bool:
+        return self.status == "pending"
+
+    @property
+    def direction(self) -> str:
+        if not self.group:
+            return "both"
+        return self.group.direction_for(self.endpoint)
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """GroupStore 的变更结果；用户可见文案由调用方映射。"""
+
+    status: str
+    group: Optional[Group] = None
+    conflicts: Mapping[str, str] = field(default_factory=dict)
+    detail: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.status in {
+            "created",
+            "active",
+            "pending",
+            "already",
+            "denied",
+            "left",
+            "deleted",
+            "updated",
+        }
+
+
 class GroupStore:
-    """互通组 CRUD 与成员关系。"""
+    """互通组 CRUD、成员关系与会话索引。"""
 
     def __init__(self, sdk: Any):
         self.sdk = sdk
         self.storage = sdk.storage
         self.logger = sdk.logger.get_child("UniChat.Groups")
-        self._last_conflict: Optional[IndexConflict] = None
 
     # ------------------------------------------------------------------ 基础
     @staticmethod
@@ -61,34 +341,44 @@ class GroupStore:
         if result is False:
             raise RuntimeError(f"storage write failed: {key}")
 
-    def get(self, gid: str) -> Optional[Dict[str, Any]]:
-        group = self.storage.get(self._gkey(str(gid)), None)
-        return group if isinstance(group, dict) else None
+    def get(self, gid: str) -> Optional[Group]:
+        raw = self.storage.get(self._gkey(str(gid)), None)
+        if not isinstance(raw, dict):
+            return None
+        try:
+            group = Group.from_dict(raw)
+        except Exception as exc:
+            self.logger.warning(f"读取互通组 {gid} 失败: {exc}")
+            return None
+        return group if group.gid else None
 
-    def save(self, group: Dict[str, Any]) -> Dict[str, Any]:
-        self._set(self._gkey(group["gid"]), group)
+    def _save(self, group: Group) -> Group:
+        self._set(self._gkey(group.gid), group.to_dict())
         return group
 
-    def gids(self) -> List[str]:
+    def _raw_gids(self) -> List[str]:
         gids = self.storage.get(INDEX_GROUPS, [])
-        return [str(g) for g in gids] if isinstance(gids, list) else []
+        return [str(gid) for gid in gids] if isinstance(gids, list) else []
 
-    def all(self) -> List[Dict[str, Any]]:
+    def gids(self) -> List[str]:
+        return [gid for gid in self._raw_gids() if self.get(gid) is not None]
+
+    def all(self) -> List[Group]:
         groups = []
         for gid in self.gids():
             group = self.get(gid)
-            if group:
+            if group is not None:
                 groups.append(group)
         return groups
 
     def _add_gid(self, gid: str) -> None:
-        gids = self.gids()
+        gids = self._raw_gids()
         if gid not in gids:
             gids.append(gid)
             self._set(INDEX_GROUPS, gids)
 
     def _remove_gid(self, gid: str) -> None:
-        self._set(INDEX_GROUPS, [g for g in self.gids() if g != gid])
+        self._set(INDEX_GROUPS, [gid_ for gid_ in self._raw_gids() if gid_ != gid])
 
     # ---------------------------------------------------------- 会话 ↔ 组索引
     def session_index(self) -> Dict[str, str]:
@@ -105,40 +395,12 @@ class GroupStore:
                 return str(gid)
         return None
 
-    def find_by_session(self, session: str) -> Optional[str]:
-        return self.find_by_keys([session])
-
-    def _bind(self, endpoint: Dict[str, Any], gid: str) -> bool:
-        """绑定 endpoint 的全部会话键；遇到其它组的键则拒绝覆盖。
-
-        冲突键若指向已删除/已无对应成员的组，会先按失效索引清理再重试；
-        仍被有效组占用时返回 False，并把明细放进 ``_last_conflict``。
-        """
-        self._last_conflict = None
-        conflict = self._check_bind(endpoint, gid)
-        if conflict is not None:
-            self._last_conflict = conflict
-            return False
-        keys = endpoint_keys(endpoint)
-        data = self.session_index()
-        changed = False
-        for key in keys:
-            if data.get(key) != gid:
-                data[key] = gid
-                changed = True
-        if changed:
-            self._set(INDEX_SESSION, data)
-        return True
-
     def _conflicts(
-        self, endpoint: Dict[str, Any], gid: str
+        self, endpoint: Endpoint, gid: str, data: Dict[str, str]
     ) -> Dict[str, str]:
-        """返回 endpoint 的会话键中已被其它组占用的部分：key -> gid。"""
-        keys = endpoint_keys(endpoint)
-        data = self.session_index()
         return {
             key: str(data[key])
-            for key in keys
+            for key in endpoint.session_keys
             if data.get(key) not in (None, gid)
         }
 
@@ -152,18 +414,19 @@ class GroupStore:
         """
         if group is _UNSET:
             group = self.get(gid)
-        if not isinstance(group, dict):
+        if not isinstance(group, Group):
             return True
-        for endpoint in group.get("endpoints", []):
-            if endpoint.get("status") == "active" and key in endpoint_keys(endpoint):
-                return False
-        return True
+        return not any(
+            endpoint.is_active and endpoint.matches([key])
+            for endpoint in group.endpoints
+        )
 
-    def _prune_stale(self, conflicts: Dict[str, str]) -> Dict[str, str]:
-        """清理 conflicts 中已失效的索引项，返回实际删除的 key -> gid。"""
+    def _prune_stale(
+        self, conflicts: Dict[str, str], data: Dict[str, str]
+    ) -> Dict[str, str]:
+        """清理 conflicts 中已失效的索引项，原地修改 data。"""
         if not conflicts:
             return {}
-        data = self.session_index()
         removed: Dict[str, str] = {}
         groups: Dict[str, Any] = {}
         for key, other in conflicts.items():
@@ -173,7 +436,6 @@ class GroupStore:
                 data.pop(key, None)
                 removed[key] = other
         if removed:
-            self._set(INDEX_SESSION, data)
             detail = "、".join(f"{key}→{gid}" for key, gid in removed.items())
             self.logger.warning(
                 f"清理失效会话索引 {len(removed)} 条（{detail}），"
@@ -191,9 +453,8 @@ class GroupStore:
             if len(keys) > 4:
                 shown += f" 等 {len(keys)} 个键"
             group = self.get(other)
-            if isinstance(group, dict):
-                name = str(group.get("name") or other)
-                parts.append(f"会话键 {shown} 已被互通组 {other}（{name}）占用")
+            if group is not None:
+                parts.append(f"会话键 {shown} 已被互通组 {other}（{group.name}）占用")
             else:
                 parts.append(f"会话键 {shown} 仍指向不存在的组 {other}")
         if len(parts) > 5:
@@ -204,13 +465,13 @@ class GroupStore:
         )
 
     def _check_bind(
-        self, endpoint: Dict[str, Any], gid: str
+        self, endpoint: Endpoint, gid: str, data: Dict[str, str]
     ) -> Optional[IndexConflict]:
-        """预检绑定：先清理失效索引，再返回仍无法覆盖的冲突。"""
-        conflicts = self._conflicts(endpoint, gid)
+        """在给定索引快照上预检绑定；会清理失效索引。"""
+        conflicts = self._conflicts(endpoint, gid, data)
         if not conflicts:
             return None
-        removed = self._prune_stale(conflicts)
+        removed = self._prune_stale(conflicts, data)
         remaining = {
             key: other for key, other in conflicts.items() if key not in removed
         }
@@ -219,8 +480,25 @@ class GroupStore:
         return IndexConflict(str(gid), remaining, self._conflict_message(remaining))
 
     @staticmethod
-    def _failure_reason(exc: Exception) -> str:
-        """把内部异常翻译成可回复给用户的简短原因。"""
+    def _bind(endpoint: Endpoint, gid: str, data: Dict[str, str]) -> bool:
+        changed = False
+        for key in endpoint.session_keys:
+            if data.get(key) != gid:
+                data[key] = gid
+                changed = True
+        return changed
+
+    @staticmethod
+    def _unbind(endpoint: Endpoint, gid: str, data: Dict[str, str]) -> bool:
+        changed = False
+        for key in endpoint.session_keys:
+            if data.get(key) == gid:
+                data.pop(key, None)
+                changed = True
+        return changed
+
+    @staticmethod
+    def _error_detail(exc: Exception) -> str:
         if isinstance(exc, IndexConflict):
             return str(exc)
         text = str(exc).strip()
@@ -229,18 +507,49 @@ class GroupStore:
             return f"存储写入失败（{key}），请检查存储后端后重试"
         if not text:
             return type(exc).__name__
-        if len(text) > 300:
-            text = text[:297] + "..."
-        return f"{type(exc).__name__}：{text}"
+        return text[:297] + "..." if len(text) > 300 else text
+
+    def _commit(
+        self,
+        group: Group,
+        *,
+        add: Iterable[Endpoint] = (),
+        remove: Iterable[Endpoint] = (),
+        delete: bool = False,
+    ) -> Group:
+        """在一个事务内校验并写入 Group 与会话索引。"""
+        add = tuple(add)
+        remove = tuple(remove)
+        with self.storage.transaction():
+            data = self.session_index()
+            original = dict(data)
+            for endpoint in add:
+                conflict = self._check_bind(endpoint, group.gid, data)
+                if conflict is not None:
+                    raise conflict
+            for endpoint in remove:
+                self._unbind(endpoint, group.gid, data)
+            for endpoint in add:
+                self._bind(endpoint, group.gid, data)
+
+            if delete:
+                self.storage.delete(self._gkey(group.gid))
+                self._remove_gid(group.gid)
+            else:
+                self._save(group)
+                self._add_gid(group.gid)
+            if data != original:
+                self._set(INDEX_SESSION, data)
+        return group
 
     def repair_indexes(self) -> int:
         """清理失效的组索引与会话索引，返回删除的条目数（幂等）。"""
         removed = 0
 
-        gids = self.gids()
-        valid = [gid for gid in gids if self.get(gid)]
-        if valid != gids:
-            removed += len(gids) - len(valid)
+        raw_gids = self._raw_gids()
+        valid = [gid for gid in raw_gids if self.get(gid) is not None]
+        if valid != raw_gids:
+            removed += len(raw_gids) - len(valid)
             self._set(INDEX_GROUPS, valid)
 
         data = self.session_index()
@@ -268,66 +577,49 @@ class GroupStore:
         try:
             self.repair_indexes()
             for group in self.all():
-                gid = str(group.get("gid"))
-                for endpoint in group.get("endpoints", []):
-                    if endpoint.get("status") == "active":
-                        if not self._bind(endpoint, gid):
-                            self.logger.warning(
-                                f"组 {gid} 会话索引迁移失败：{self._last_conflict}"
+                for endpoint in group.active_endpoints:
+                    try:
+                        with self.storage.transaction():
+                            data = self.session_index()
+                            original = dict(data)
+                            conflict = self._check_bind(
+                                endpoint, group.gid, data
                             )
+                            if conflict is not None:
+                                raise conflict
+                            self._bind(endpoint, group.gid, data)
+                            if data != original:
+                                self._set(INDEX_SESSION, data)
+                    except Exception as exc:
+                        self.logger.warning(
+                            f"组 {group.gid} 会话索引迁移失败：{exc}"
+                        )
         except Exception as exc:
             self.logger.warning(f"迁移会话索引失败: {exc}")
 
-    def _unbind(self, endpoint: Dict[str, Any], gid: str) -> None:
-        """只删除仍指向该 gid 的键，避免误删其它组的索引。"""
-        keys = endpoint_keys(endpoint)
-        data = self.session_index()
-        changed = False
-        for key in keys:
-            if data.get(key) == gid:
-                data.pop(key, None)
-                changed = True
-        if changed:
-            self._set(INDEX_SESSION, data)
-
     # ------------------------------------------------------------ 成员关系
-    @staticmethod
-    def endpoint_for(
-        group: Dict[str, Any], keys: Iterable[str]
-    ) -> Optional[Dict[str, Any]]:
-        matches = [
-            endpoint
-            for endpoint in group.get("endpoints", [])
-            if endpoint_matches(endpoint, keys)
-        ]
-        for endpoint in matches:
-            if endpoint.get("status") == "active":
-                return endpoint
-        return matches[0] if matches else None
-
-    def is_member(self, group: Dict[str, Any], keys: Iterable[str]) -> bool:
-        endpoint = self.endpoint_for(group, keys)
-        return bool(endpoint and endpoint.get("status") == "active")
-
-    def membership(self, keys: Iterable[str]) -> Membership:
-        """返回当前会话的 (gid, group, endpoint, status)，包含待审批。"""
+    def _membership_for_keys(self, keys: Iterable[str]) -> Membership:
         keys = list(keys)
         gid = self.find_by_keys(keys)
         if gid:
             group = self.get(gid)
-            endpoint = self.endpoint_for(group, keys) if group else None
-            if group and endpoint:
-                return gid, group, endpoint, str(endpoint.get("status") or "")
+            endpoint = group.endpoint_for(keys) if group is not None else None
+            if group is not None and endpoint is not None:
+                return Membership(group, endpoint, endpoint.status)
 
         # 待审批 endpoint 不进入 session 索引，只能扫描组。
         for group in self.all():
-            endpoint = self.endpoint_for(group, keys)
-            if endpoint and endpoint.get("status") == "pending":
-                return str(group.get("gid")), group, endpoint, "pending"
-        return None, None, None, ""
+            endpoint = group.endpoint_for(keys)
+            if endpoint is not None and endpoint.is_pending:
+                return Membership(group, endpoint, "pending")
+        return Membership()
 
-    def same_session(self, endpoint: Dict[str, Any], keys: Iterable[str]) -> bool:
-        return endpoint_matches(endpoint, keys)
+    def membership(self, conversation: Conversation) -> Membership:
+        return self._membership_for_keys(conversation.session_keys)
+
+    def is_member(self, group: Group, keys: Iterable[str]) -> bool:
+        endpoint = group.endpoint_for(keys)
+        return bool(endpoint and endpoint.is_active)
 
     # ---------------------------------------------------------------- 全局/管理员
     def global_enabled(self) -> bool:
@@ -375,224 +667,238 @@ class GroupStore:
                 return gid
         return ""
 
-    @staticmethod
-    def _endpoint(
-        endpoint: Dict[str, Any], by: Dict[str, Any], status: str
-    ) -> Dict[str, Any]:
-        target_id = str(endpoint.get("target_id", ""))
-        platform = str(endpoint.get("platform", ""))
-        return {
-            "session": str(endpoint.get("session") or f"{platform}:{target_id}"),
-            "session_keys": list(endpoint.get("session_keys") or []),
-            "platform": platform,
-            "display_platform": str(endpoint.get("display_platform", "")),
-            "detail_type": str(endpoint.get("detail_type", "group")),
-            "receive_type": str(endpoint.get("receive_type", "")),
-            "target_id": target_id,
-            "account_id": str(endpoint.get("account_id", "")),
-            "label": str(endpoint.get("label") or f"{platform}:{target_id}"),
-            "direction": str(endpoint.get("direction", "")),
-            "status": status,
-            "added_at": int(time.time()),
-            "by": by,
-        }
-
     def create(
         self,
         name: str,
-        endpoint: Dict[str, Any],
-        owner: Dict[str, Any],
+        conversation: Conversation,
+        identity: Identity,
         max_groups: int = 20,
-    ) -> Tuple[Optional[Dict[str, Any]], str]:
+    ) -> Outcome:
         try:
-            # 先清理历史遗留的失效索引，避免它们占用组数上限。
-            self.repair_indexes()
+            limit = max(1, int(max_groups or 20))
+        except (TypeError, ValueError):
+            limit = 20
+        try:
+            if len(self.gids()) >= limit:
+                return Outcome(
+                    "limit", detail=f"互通组数量已达上限（{limit}）"
+                )
         except Exception as exc:
-            self.logger.warning(f"创建前清理索引失败: {exc}")
-        limit = max(1, int(max_groups or 20))
-        if len(self.gids()) >= limit:
-            return None, f"互通组数量已达上限（{limit}）"
-        gid = self.random_gid()
-        if not gid:
-            return None, "组号生成失败，请重试"
-        group = {
-            "gid": gid,
-            "name": name or gid,
-            "owner": owner,
-            "created_at": int(time.time()),
-            "enabled": True,
-            "direction": "both",
-            "endpoints": [self._endpoint(endpoint, owner, "active")],
-        }
+            return Outcome("error", detail=self._error_detail(exc))
+
         try:
-            conflict = self._check_bind(group["endpoints"][0], gid)
-            if conflict is not None:
-                self.logger.error(f"创建互通组失败：{conflict}")
-                return None, str(conflict)
-            with self.storage.transaction():
-                self.save(group)
-                self._add_gid(gid)
-                if not self._bind(group["endpoints"][0], gid):
-                    raise self._last_conflict or RuntimeError("会话索引冲突")
+            gid = self.random_gid()
+        except Exception as exc:
+            return Outcome("error", detail=self._error_detail(exc))
+        if not gid:
+            return Outcome("error", detail="组号生成失败，请重试")
+        endpoint = Endpoint.from_conversation(conversation, identity, "active")
+        group = Group(
+            gid=gid,
+            name=str(name or gid)[:32],
+            owner=Owner.from_identity(conversation, identity),
+            created_at=int(time.time()),
+            enabled=True,
+            direction="both",
+            endpoints=(endpoint,),
+        )
+        try:
+            self._commit(group, add=(endpoint,))
+        except IndexConflict as exc:
+            self.logger.error(f"创建互通组失败：{exc}")
+            return Outcome(
+                "conflict", conflicts=exc.conflicts, detail=str(exc)
+            )
         except Exception as exc:
             self.logger.error(f"创建互通组失败: {exc}")
-            return None, self._failure_reason(exc)
-        return group, ""
+            return Outcome("error", detail=self._error_detail(exc))
+        return Outcome("created", group=group)
 
     def join(
         self,
         gid: str,
-        endpoint: Dict[str, Any],
-        by: Dict[str, Any],
+        conversation: Conversation,
+        identity: Identity,
         require_approve: bool = True,
-    ) -> Tuple[Optional[Dict[str, Any]], str]:
+    ) -> Outcome:
         group = self.get(gid)
-        if not group:
-            return None, "组不存在"
+        if group is None:
+            return Outcome("not_found", detail="组不存在")
 
-        keys = endpoint_keys(endpoint)
-        other_gid, _, _, other_status = self.membership(keys)
-        if other_gid and other_gid != str(gid):
-            return None, f"当前会话已在/申请互通组 {other_gid}，请先退出或等待审批"
-        if other_gid == str(gid):
-            return group, "already" if other_status == "active" else "pending"
+        current = self.membership(conversation)
+        if current.gid and current.gid != str(gid):
+            return Outcome(
+                "conflict",
+                detail=(
+                    f"当前会话已在/申请互通组 {current.gid}，"
+                    "请先退出或等待审批"
+                ),
+            )
+        if current.gid == str(gid):
+            return Outcome(
+                "already" if current.active else "pending",
+                group=current.group,
+            )
 
         status = "pending" if require_approve else "active"
-        entry = self._endpoint(endpoint, by, status)
-        group = dict(group)
-        group["endpoints"] = list(group.get("endpoints", [])) + [entry]
+        endpoint = Endpoint.from_conversation(conversation, identity, status)
+        new_group = group.with_endpoints(group.endpoints + (endpoint,))
         try:
-            if status == "active":
-                conflict = self._check_bind(entry, str(gid))
-                if conflict is not None:
-                    self.logger.error(f"加入互通组失败：{conflict}")
-                    return None, str(conflict)
-            with self.storage.transaction():
-                self.save(group)
-                if status == "active" and not self._bind(entry, str(gid)):
-                    raise self._last_conflict or RuntimeError("会话索引冲突")
+            self._commit(
+                new_group, add=(endpoint,) if status == "active" else ()
+            )
+        except IndexConflict as exc:
+            self.logger.error(f"加入互通组失败：{exc}")
+            return Outcome(
+                "conflict", conflicts=exc.conflicts, detail=str(exc)
+            )
         except Exception as exc:
             self.logger.error(f"加入互通组失败: {exc}")
-            return None, self._failure_reason(exc)
-        return group, status
+            return Outcome("error", detail=self._error_detail(exc))
+        return Outcome(status, group=new_group)
 
     @staticmethod
-    def pending(group: Dict[str, Any]) -> List[Dict[str, Any]]:
-        return [
-            ep
-            for ep in group.get("endpoints", [])
-            if ep.get("status") == "pending"
-        ]
+    def pending(group: Group) -> List[Endpoint]:
+        return list(group.pending_endpoints)
 
-    def approve(self, gid: str, index: int) -> Tuple[Optional[Dict[str, Any]], str]:
+    def approve(self, gid: str, index: int) -> Outcome:
         group = self.get(gid)
-        if not group:
-            return None, "组不存在"
-        group = dict(group)
-        group["endpoints"] = [
-            dict(ep) for ep in group.get("endpoints", [])
+        if group is None:
+            return Outcome("not_found", detail="组不存在")
+        pending_positions = [
+            position
+            for position, endpoint in enumerate(group.endpoints)
+            if endpoint.is_pending
         ]
-        pending = self.pending(group)
-        if index < 1 or index > len(pending):
-            return None, f"序号无效（当前待审批 {len(pending)} 个）"
-        endpoint = pending[index - 1]
-        keys = endpoint_keys(endpoint)
+        if index < 1 or index > len(pending_positions):
+            return Outcome(
+                "invalid",
+                detail=f"序号无效（当前待审批 {len(pending_positions)} 个）",
+            )
+        position = pending_positions[index - 1]
+        endpoint = replace(group.endpoints[position], status="active")
 
-        other_gid, _, _, _ = self.membership(keys)
-        if other_gid and other_gid != str(gid):
-            return None, f"该会话已加入互通组 {other_gid}，请先退出"
+        other = self._membership_for_keys(endpoint.session_keys)
+        if other.gid and other.gid != str(gid):
+            return Outcome(
+                "conflict",
+                detail=f"该会话已加入互通组 {other.gid}，请先退出",
+            )
 
-        endpoint["status"] = "active"
+        endpoints = list(group.endpoints)
+        endpoints[position] = endpoint
+        new_group = group.with_endpoints(endpoints)
         try:
-            conflict = self._check_bind(endpoint, str(gid))
-            if conflict is not None:
-                self.logger.error(f"审批互通组失败：{conflict}")
-                return None, str(conflict)
-            with self.storage.transaction():
-                self.save(group)
-                if not self._bind(endpoint, str(gid)):
-                    raise self._last_conflict or RuntimeError("会话索引冲突")
+            self._commit(new_group, add=(endpoint,))
+        except IndexConflict as exc:
+            self.logger.error(f"审批互通组失败：{exc}")
+            return Outcome(
+                "conflict", conflicts=exc.conflicts, detail=str(exc)
+            )
         except Exception as exc:
             self.logger.error(f"审批互通组失败: {exc}")
-            return None, self._failure_reason(exc)
-        return group, ""
+            return Outcome("error", detail=self._error_detail(exc))
+        return Outcome("active", group=new_group)
 
-    def deny(self, gid: str, index: int) -> Tuple[Optional[Dict[str, Any]], str]:
+    def deny(self, gid: str, index: int) -> Outcome:
         group = self.get(gid)
-        if not group:
-            return None, "组不存在"
-        group = dict(group)
-        group["endpoints"] = [
-            dict(ep) for ep in group.get("endpoints", [])
+        if group is None:
+            return Outcome("not_found", detail="组不存在")
+        pending_positions = [
+            position
+            for position, endpoint in enumerate(group.endpoints)
+            if endpoint.is_pending
         ]
-        pending = self.pending(group)
-        if index < 1 or index > len(pending):
-            return None, f"序号无效（当前待审批 {len(pending)} 个）"
-        endpoint = pending[index - 1]
-        group["endpoints"] = [
-            ep for ep in group.get("endpoints", []) if ep is not endpoint
-        ]
+        if index < 1 or index > len(pending_positions):
+            return Outcome(
+                "invalid",
+                detail=f"序号无效（当前待审批 {len(pending_positions)} 个）",
+            )
+        position = pending_positions[index - 1]
+        endpoint = group.endpoints[position]
+        new_group = group.with_endpoints(
+            item
+            for item_index, item in enumerate(group.endpoints)
+            if item_index != position
+        )
         try:
-            with self.storage.transaction():
-                self.save(group)
-                self._unbind(endpoint, str(gid))
+            self._commit(new_group, remove=(endpoint,))
         except Exception as exc:
             self.logger.error(f"拒绝审批失败: {exc}")
-            return None, self._failure_reason(exc)
-        return group, ""
+            return Outcome("error", detail=self._error_detail(exc))
+        return Outcome("denied", group=new_group)
 
-    def leave(self, keys: Iterable[str]) -> Optional[str]:
-        keys = list(keys)
-        gid, group, _, _ = self.membership(keys)
-        if not gid or not group:
-            return None
-        removed = [
-            ep for ep in group.get("endpoints", []) if endpoint_matches(ep, keys)
-        ]
+    def leave(self, conversation: Conversation) -> Outcome:
+        current = self.membership(conversation)
+        if current.group is None:
+            return Outcome("not_found", detail="当前会话不在任何互通组中")
+        removed = tuple(
+            endpoint
+            for endpoint in current.group.endpoints
+            if endpoint.matches(conversation.session_keys)
+        )
         if not removed:
-            return None
-        group["endpoints"] = [
-            ep
-            for ep in group.get("endpoints", [])
-            if not endpoint_matches(ep, keys)
-        ]
+            return Outcome("not_found", detail="当前会话不在任何互通组中")
+        new_group = current.group.with_endpoints(
+            endpoint
+            for endpoint in current.group.endpoints
+            if not endpoint.matches(conversation.session_keys)
+        )
         try:
-            with self.storage.transaction():
-                self.save(group)
-                for endpoint in removed:
-                    self._unbind(endpoint, str(gid))
+            self._commit(new_group, remove=removed)
         except Exception as exc:
             self.logger.error(f"退出互通组失败: {exc}")
-            return None
-        return gid
+            return Outcome("error", detail=self._error_detail(exc))
+        return Outcome("left", group=new_group)
 
-    def toggle(self, gid: str, enabled: Optional[bool] = None) -> Optional[Dict[str, Any]]:
+    def toggle(
+        self, gid: str, enabled: Optional[bool] = None
+    ) -> Outcome:
         group = self.get(gid)
-        if not group:
-            return None
-        group["enabled"] = (
-            (not group.get("enabled", True)) if enabled is None else bool(enabled)
+        if group is None:
+            return Outcome("not_found", detail="组不存在")
+        new_group = replace(
+            group,
+            enabled=(not group.enabled if enabled is None else bool(enabled)),
         )
-        return self.save(group)
-
-    def set_direction(self, gid: str, direction: str) -> Optional[Dict[str, Any]]:
-        group = self.get(gid)
-        if not group or direction not in DIRECTIONS:
-            return None
-        group["direction"] = direction
-        return self.save(group)
-
-    def delete(self, gid: str) -> bool:
-        group = self.get(gid)
-        if not group:
-            return False
         try:
-            with self.storage.transaction():
-                for endpoint in group.get("endpoints", []):
-                    self._unbind(endpoint, str(gid))
-                self.storage.delete(self._gkey(str(gid)))
-                self._remove_gid(str(gid))
+            self._commit(new_group)
+        except Exception as exc:
+            self.logger.error(f"切换互通组失败: {exc}")
+            return Outcome("error", detail=self._error_detail(exc))
+        return Outcome("updated", group=new_group)
+
+    def set_direction(self, gid: str, direction: str) -> Outcome:
+        group = self.get(gid)
+        if group is None:
+            return Outcome("not_found", detail="组不存在")
+        if direction not in DIRECTIONS:
+            return Outcome("invalid", detail="方向必须是 both / in / out")
+        new_group = replace(group, direction=direction)
+        try:
+            self._commit(new_group)
+        except Exception as exc:
+            self.logger.error(f"设置互通组方向失败: {exc}")
+            return Outcome("error", detail=self._error_detail(exc))
+        return Outcome("updated", group=new_group)
+
+    def delete(self, gid: str) -> Outcome:
+        group = self.get(gid)
+        if group is None:
+            return Outcome("not_found", detail="组不存在")
+        try:
+            self._commit(group, remove=group.endpoints, delete=True)
         except Exception as exc:
             self.logger.error(f"删除互通组失败: {exc}")
-            return False
-        return True
+            return Outcome("error", detail=self._error_detail(exc))
+        return Outcome("deleted")
+
+    def visible_for(
+        self, membership: Membership, see_all: bool = False
+    ) -> List[Group]:
+        groups = self.all()
+        if see_all:
+            return groups
+        if not membership.active or not membership.gid:
+            return []
+        return [group for group in groups if group.gid == membership.gid]

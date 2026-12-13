@@ -14,9 +14,21 @@ UniChat 的转发单元。一个组包含若干成员端点、方向（`both` / 
 
 互通组中的一个成员会话，包含 `platform`、`detail_type`、`target_id`、`account_id`、`status` 和一组兼容旧数据的会话键。待审批端点不进入会话索引。
 
+### 成员关系（Membership）
+
+一个 Conversation 在一个 Group 中的关系，包含 Group、Endpoint 和状态（`active` / `pending` / `none`）。`GroupStore.membership()` 返回它；待审批状态不进入会话索引。
+
+### 创建者（Owner）
+
+Group 创建者的身份快照，包含身份键、`uid`、平台用户 ID 和昵称；组所有权判断使用它，避免绑定 UniBind 后失去所有权。
+
 ### 统一身份（Identity）
 
 由 UniBind 或自定义解析器解析出的跨平台身份，包含 `uid`（UniBind 的 `aid`）和 `nickname`。模块管理员和组所有权都用它做跨平台比对。
+
+### 权限决策（Authority）
+
+回答一个 Identity 能否对某个 Group 执行某类 Action 的 module；隐藏框架主人、模块管理员、组创建者、群内管理员和成员关系的组合规则。`Authority.decide()` 返回带 `Actor` 和 reason code 的 `Decision`。
 
 ### 来源平台 / 显示平台
 
@@ -25,7 +37,7 @@ UniChat 的转发单元。一个组包含若干成员端点、方向（`both` / 
 
 ### 消息映射（MsgMap）
 
-进程内「源消息 ID → 已转发目标消息列表」映射，用于编辑/撤回同步。按组限制容量，重启后失效。
+进程内「源会话（`platform:target_id`）+ 源消息 ID → 已转发目标消息列表」映射，用于编辑/撤回同步。按组限制容量，重启后失效。消息 ID 只在平台内唯一，因此键必须带来源会话。
 
 ## Architecture terms
 

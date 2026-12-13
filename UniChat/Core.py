@@ -1,21 +1,22 @@
-"""UniChat 模块入口：生命周期、命令、事件、权限与路由注册。"""
+"""UniChat 模块入口：生命周期、命令、事件与路由注册。"""
 
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, Optional
+from typing import Any
 
 from ErisPulse.Core.Bases import BaseModule
 from ErisPulse.Core.Event import Event, command, message, notice
 
 from . import config as config_mod
 from . import dashboard
+from .authority import Action, Authority
 from .compat import ensure_module_reload
 from .config import UniChatConfig
-from .groups import DIRECTIONS, GroupStore
-from .identity import default_resolver, identity_key
-from .relay import Relay
-from .session import SOURCE_KINDS, conversation_of
+from .groups import DIRECTIONS, Group, GroupStore
+from .identity import default_resolver
+from .relay import EventKind, Relay
+from .session import conversation_of
 from .transport import Transport
 
 MODULE_NAME = "UniChat"
@@ -36,6 +37,12 @@ class Main(BaseModule):
         self.store = GroupStore(self.sdk)
         self.identity = default_resolver
         self.transport = Transport(self.sdk, self.logger)
+        self.authority = Authority(
+            self.sdk,
+            self.store,
+            self.identity,
+            self._cfg,
+        )
         self.relay = Relay(
             self.sdk,
             self.logger,
@@ -150,14 +157,10 @@ class Main(BaseModule):
                 self.logger.error(f"通知处理失败: {exc}", exc_info=True)
 
     async def _handle_notice(self, event: Event):
-        if Relay.is_recall_event(event):
+        kind = Relay.classify(event)
+        if kind is EventKind.RECALL:
             await self.relay.sync_recall(event, self.store)
-            return
-        detail = str(event.get_detail_type() or "").lower()
-        raw_type = str(event.get_raw_type() or "").lower()
-        sub_type = str(event.get("sub_type") or "").lower()
-        text = f"{detail} {raw_type} {sub_type}"
-        if any(word in text for word in ("edit", "update", "edited")):
+        elif kind is EventKind.EDIT:
             await self.relay.sync_edit(event, self.store)
 
     def _register_routes(self):
@@ -198,120 +201,6 @@ class Main(BaseModule):
 
     async def _api_delete(self, request):
         return await dashboard.api_delete(self, request)
-
-    # ------------------------------------------------------------ 权限
-    def _is_master(self, event: Event) -> bool:
-        from ErisPulse.Core import master
-
-        conv = conversation_of(event)
-        try:
-            if master.is_master(conv.source_platform, conv.source_user_id):
-                return True
-        except Exception:
-            pass
-        try:
-            return bool(master.is_master(event))
-        except Exception:
-            return False
-
-    async def _identity(self, event: Event) -> Dict[str, str]:
-        conv = conversation_of(event)
-        cfg = self._cfg()
-        info = await self.identity.resolve(
-            self.sdk,
-            conv.source_platform,
-            conv.source_user_id,
-            conv.nickname,
-            bool(config_mod.value(cfg, "use_unibind", True)),
-        )
-        return {
-            "platform": conv.source_platform,
-            "user_id": conv.source_user_id,
-            "uid": info.uid,
-            "nickname": info.nickname or conv.nickname,
-            "key": identity_key(conv.source_platform, conv.source_user_id, info.uid),
-        }
-
-    def _is_module_admin(
-        self, event: Event, identity: Optional[Dict[str, str]] = None
-    ) -> bool:
-        if self._is_master(event):
-            return True
-        if identity:
-            key = f"{identity.get('platform')}:{identity.get('user_id')}"
-            uid = identity.get("uid", "")
-        else:
-            conv = conversation_of(event)
-            key = f"{conv.source_platform}:{conv.source_user_id}"
-            uid = ""
-        return self.store.is_admin(key, uid)
-
-    @staticmethod
-    def _sender_role(event: Event) -> str:
-        role = ""
-        try:
-            role = str(event.get_sender_role() or "")
-        except Exception:
-            role = ""
-        if not role:
-            try:
-                sender = event.get("sender") or {}
-                if isinstance(sender, dict):
-                    role = str(sender.get("role") or "")
-            except Exception:
-                role = ""
-        if not role:
-            role = str(event.get("role") or "")
-        return role.lower()
-
-    def _is_session_admin(self, event: Event) -> bool:
-        return self._sender_role(event) in ("owner", "admin", "administrator")
-
-    @staticmethod
-    def _owns_group(group: Dict[str, Any], identity: Dict[str, str]) -> bool:
-        owner = group.get("owner") or {}
-        if not isinstance(owner, dict):
-            return False
-        if owner.get("key") and owner["key"] == identity.get("key"):
-            return True
-        if owner.get("uid") and owner.get("uid") == identity.get("uid"):
-            return True
-        # 创建时尚无统一身份、之后才绑定 UniBind 的用户：owner 里保留了
-        # 平台身份，继续匹配它，避免绑定后失去组所有权。
-        return bool(
-            owner.get("platform")
-            and owner.get("user_id")
-            and owner.get("platform") == identity.get("platform")
-            and owner.get("user_id") == identity.get("user_id")
-        )
-
-    def _in_group(self, group: Dict[str, Any], keys) -> bool:
-        return self.store.is_member(group, keys)
-
-    @staticmethod
-    def _endpoint_of(event: Event) -> Dict[str, Any]:
-        conv = conversation_of(event)
-        return {
-            "session": conv.stable_key,
-            "session_keys": list(conv.session_keys),
-            "platform": conv.source_platform,
-            "display_platform": conv.display_platform,
-            "detail_type": conv.send_type or conv.receive_type,
-            "receive_type": conv.receive_type,
-            "target_id": conv.target_id,
-            "account_id": conv.account_id,
-            "label": f"{conv.source_platform}:{conv.target_id}",
-            "direction": "",
-        }
-
-    def _session_group(self, event: Event) -> Optional[Dict[str, Any]]:
-        conv = conversation_of(event)
-        gid = self.store.find_by_keys(conv.session_keys)
-        return self.store.get(gid) if gid else None
-
-    def _membership(self, event: Event):
-        conv = conversation_of(event)
-        return self.store.membership(conv.session_keys)
 
     # ------------------------------------------------------------ 命令分发
     async def _dispatch_command(self, event: Event):
@@ -370,45 +259,42 @@ class Main(BaseModule):
         except (TypeError, ValueError):
             return default
 
-    def _format_group(self, group: Dict[str, Any]) -> str:
-        endpoints = group.get("endpoints", [])
-        active = [ep for ep in endpoints if ep.get("status") == "active"]
-        pending = [ep for ep in endpoints if ep.get("status") == "pending"]
+    def _format_group(self, group: Group) -> str:
+        active = group.active_endpoints
+        pending = group.pending_endpoints
         lines = [
-            f"组号：{group.get('gid')}（{group.get('name')}）",
-            f"开关：{'开' if group.get('enabled', True) else '关'}"
-            f"｜方向：{group.get('direction', 'both')}",
+            f"组号：{group.gid}（{group.name}）",
+            f"开关：{'开' if group.enabled else '关'}"
+            f"｜方向：{group.direction}",
             f"成员会话（{len(active)}）：",
         ]
         for endpoint in active:
-            lines.append(f"  · {endpoint.get('label')}")
+            lines.append(f"  · {endpoint.label}")
         if pending:
             lines.append(f"待审批（{len(pending)}）：")
             for index, endpoint in enumerate(pending, 1):
-                lines.append(f"  {index}. {endpoint.get('label')}")
+                lines.append(f"  {index}. {endpoint.label}")
         return "\n".join(lines)
 
     # ------------------------------------------------------------ 组命令
     async def _cmd_create(self, event: Event, args):
         conv = conversation_of(event)
-        identity = await self._identity(event)
-        if not (
-            self._is_module_admin(event, identity) or self._is_session_admin(event)
-        ):
+        decision = await self.authority.decide(event, Action.CREATE)
+        if not decision.allowed:
             await event.reply("权限不足：仅群主/管理员或模块管理员可创建互通组")
             return
         if not conv.is_group_like or not conv.target_id:
             await event.reply("仅支持群组/频道类会话创建互通组")
             return
-        existing_gid, _, _, status = self._membership(event)
-        if existing_gid:
-            if status == "pending":
+        existing = decision.actor.membership
+        if existing.gid:
+            if existing.pending:
                 await event.reply(
-                    f"当前会话已有待审批申请（组 {existing_gid}），请先等待审批或退出"
+                    f"当前会话已有待审批申请（组 {existing.gid}），请先等待审批或退出"
                 )
             else:
                 await event.reply(
-                    f"当前会话已在组 {existing_gid} 中，请先 /unichat leave"
+                    f"当前会话已在组 {existing.gid} 中，请先 /unichat leave"
                 )
             return
         if not args:
@@ -416,18 +302,19 @@ class Main(BaseModule):
             return
         name = " ".join(args)[:32]
         cfg = self._cfg()
-        group, error = self.store.create(
+        outcome = self.store.create(
             name,
-            self._endpoint_of(event),
-            identity,
+            conv,
+            decision.actor.identity,
             config_mod.value(cfg, "max_groups", 20),
         )
-        if not group:
-            await event.reply(f"创建失败：{error}")
+        if outcome.status != "created" or outcome.group is None:
+            await event.reply(f"创建失败：{outcome.detail or outcome.status}")
             return
+        group = outcome.group
         await event.reply(
-            f"互通组已创建：{group['gid']}（{name}）\n"
-            f"其他会话可发送 /unichat join {group['gid']} 申请加入"
+            f"互通组已创建：{group.gid}（{name}）\n"
+            f"其他会话可发送 /unichat join {group.gid} 申请加入"
         )
 
     async def _cmd_join(self, event: Event, args):
@@ -435,10 +322,8 @@ class Main(BaseModule):
             await event.reply("用法：/unichat join <组号>")
             return
         conv = conversation_of(event)
-        identity = await self._identity(event)
-        if not (
-            self._is_module_admin(event, identity) or self._is_session_admin(event)
-        ):
+        decision = await self.authority.decide(event, Action.JOIN)
+        if not decision.allowed:
             await event.reply("权限不足：仅群主/管理员或模块管理员可申请加入")
             return
         if not conv.is_group_like or not conv.target_id:
@@ -450,14 +335,14 @@ class Main(BaseModule):
         if not group:
             await event.reply("加入失败：组不存在")
             return
-        existing_gid, _, _, status = self._membership(event)
-        if existing_gid and existing_gid != gid:
+        existing = decision.actor.membership
+        if existing.gid and existing.gid != gid:
             await event.reply(
-                f"当前会话已在/申请互通组 {existing_gid}，请先退出或等待审批"
+                f"当前会话已在/申请互通组 {existing.gid}，请先退出或等待审批"
             )
             return
-        if existing_gid == gid:
-            if status == "active":
+        if existing.gid == gid:
+            if existing.active:
                 await event.reply(f"当前会话已在互通组 {gid} 中")
             else:
                 await event.reply(
@@ -468,20 +353,25 @@ class Main(BaseModule):
         require_approve = bool(
             config_mod.value(self._cfg(), "require_approve", True)
         )
-        group, status = self.store.join(
-            gid, self._endpoint_of(event), identity, require_approve
+        outcome = self.store.join(
+            gid,
+            conv,
+            decision.actor.identity,
+            require_approve,
         )
-        if group is None:
-            await event.reply(f"加入失败：{status}")
+        if outcome.status not in ("active", "pending", "already"):
+            await event.reply(f"加入失败：{outcome.detail or outcome.status}")
             return
-        if status == "active":
-            await event.reply(f"已加入互通组 {group['gid']}（{group['name']}）")
-        elif status == "pending":
+        group = outcome.group
+        if outcome.status == "active" and group is not None:
+            await event.reply(f"已加入互通组 {group.gid}（{group.name}）")
+        elif outcome.status == "pending" and group is not None:
             await event.reply(
-                f"已提交申请，等待创建者审批：/unichat approve {group['gid']} <序号>"
+                f"已提交申请，等待创建者审批："
+                f"/unichat approve {group.gid} <序号>"
             )
-        else:
-            await event.reply(f"当前会话已在互通组 {group['gid']} 中")
+        elif group is not None:
+            await event.reply(f"当前会话已在互通组 {group.gid} 中")
 
     async def _cmd_approve(self, event: Event, args):
         if len(args) < 2:
@@ -492,24 +382,15 @@ class Main(BaseModule):
         if not group:
             await event.reply("组不存在")
             return
-        identity = await self._identity(event)
-        if not (
-            self._is_module_admin(event, identity)
-            or self._owns_group(group, identity)
-        ):
+        decision = await self.authority.decide(event, Action.APPROVE, group)
+        if not decision.allowed:
             await event.reply("权限不足：仅创建者或模块管理员可审批")
             return
-        group, error = self.store.approve(gid, self._to_int(args[1]))
-        if not group:
-            await event.reply(f"审批失败：{error}")
+        outcome = self.store.approve(gid, self._to_int(args[1]))
+        if outcome.status != "active" or outcome.group is None:
+            await event.reply(f"审批失败：{outcome.detail or outcome.status}")
             return
-        active = len(
-            [
-                endpoint
-                for endpoint in group.get("endpoints", [])
-                if endpoint.get("status") == "active"
-            ]
-        )
+        active = len(outcome.group.active_endpoints)
         await event.reply(f"已通过审批，互通组 {gid} 现有 {active} 个活跃会话")
 
     async def _cmd_deny(self, event: Event, args):
@@ -521,63 +402,51 @@ class Main(BaseModule):
         if not group:
             await event.reply("组不存在")
             return
-        identity = await self._identity(event)
-        if not (
-            self._is_module_admin(event, identity)
-            or self._owns_group(group, identity)
-        ):
+        decision = await self.authority.decide(event, Action.DENY, group)
+        if not decision.allowed:
             await event.reply("权限不足：仅创建者或模块管理员可审批")
             return
-        group, error = self.store.deny(gid, self._to_int(args[1]))
-        if not group:
-            await event.reply(f"操作失败：{error}")
+        outcome = self.store.deny(gid, self._to_int(args[1]))
+        if outcome.status != "denied":
+            await event.reply(f"操作失败：{outcome.detail or outcome.status}")
             return
         await event.reply(f"已拒绝该申请（组 {gid}）")
 
     async def _cmd_leave(self, event: Event, args):
-        identity = await self._identity(event)
-        if not (
-            self._is_session_admin(event)
-            or self._is_module_admin(event, identity)
-        ):
+        decision = await self.authority.decide(event, Action.LEAVE)
+        if not decision.allowed:
             await event.reply("权限不足：仅群主/管理员或模块管理员可退出")
             return
         conv = conversation_of(event)
-        gid = self.store.leave(conv.session_keys)
-        if not gid:
+        outcome = self.store.leave(conv)
+        if outcome.status == "not_found":
             await event.reply("当前会话不在任何互通组中")
             return
-        await event.reply(f"已退出互通组 {gid}")
+        if outcome.status != "left" or outcome.group is None:
+            await event.reply(f"退出失败：{outcome.detail or outcome.status}")
+            return
+        await event.reply(f"已退出互通组 {outcome.group.gid}")
 
     async def _cmd_list(self, event: Event, args):
-        groups = self.store.all()
-        if not groups:
+        if not self.store.all():
             await event.reply("暂无互通组，可用 /unichat create <名称> 创建")
             return
-        conv = conversation_of(event)
-        identity = await self._identity(event)
-        if not self._is_module_admin(event, identity):
-            groups = [
-                group
-                for group in groups
-                if self.store.is_member(group, conv.session_keys)
-            ]
-            if not groups:
-                await event.reply("当前会话未加入任何互通组")
-                return
+        decision = await self.authority.decide(event, Action.LIST)
+        groups = self.store.visible_for(
+            decision.actor.membership,
+            see_all=decision.actor.is_module_admin,
+        )
+        if not groups:
+            await event.reply("当前会话未加入任何互通组")
+            return
         lines = [f"互通组（{len(groups)}）："]
         for group in groups:
-            endpoints = group.get("endpoints", [])
-            active = len(
-                [ep for ep in endpoints if ep.get("status") == "active"]
-            )
-            pending = len(
-                [ep for ep in endpoints if ep.get("status") == "pending"]
-            )
+            active = len(group.active_endpoints)
+            pending = len(group.pending_endpoints)
             lines.append(
-                f"· {group.get('gid')} {group.get('name')}｜{active} 会话"
-                f"｜方向 {group.get('direction', 'both')}"
-                f"｜{'开' if group.get('enabled', True) else '关'}"
+                f"· {group.gid} {group.name}｜{active} 会话"
+                f"｜方向 {group.direction}"
+                f"｜{'开' if group.enabled else '关'}"
                 f"｜待审批 {pending}"
             )
         await event.reply("\n".join(lines))
@@ -592,11 +461,8 @@ class Main(BaseModule):
         if not group:
             await event.reply("未找到组，用法：/unichat info <组号>")
             return
-        identity = await self._identity(event)
-        if not (
-            self._is_module_admin(event, identity)
-            or self._in_group(group, conv.session_keys)
-        ):
+        decision = await self.authority.decide(event, Action.INFO, group)
+        if not decision.allowed:
             await event.reply("权限不足：仅组内成员可查看")
             return
         await event.reply(self._format_group(group))
@@ -608,21 +474,16 @@ class Main(BaseModule):
         if not group:
             await event.reply("未找到组，用法：/unichat on|off [组号]")
             return
-        identity = await self._identity(event)
-        allowed = (
-            self._is_module_admin(event, identity)
-            or self._owns_group(group, identity)
-            or (
-                self._is_session_admin(event)
-                and self._in_group(group, conv.session_keys)
-            )
-        )
-        if not allowed:
+        decision = await self.authority.decide(event, Action.TOGGLE, group)
+        if not decision.allowed:
             await event.reply("权限不足：仅创建者、组内管理员或模块管理员可操作")
             return
-        group = self.store.toggle(gid, enabled)
+        outcome = self.store.toggle(gid, enabled)
+        if outcome.status != "updated" or outcome.group is None:
+            await event.reply(f"操作失败：{outcome.detail or outcome.status}")
+            return
         await event.reply(
-            f"互通组 {gid} 已{'开启' if group.get('enabled') else '关闭'}"
+            f"互通组 {gid} 已{'开启' if outcome.group.enabled else '关闭'}"
         )
 
     async def _cmd_on(self, event: Event, args):
@@ -641,20 +502,16 @@ class Main(BaseModule):
         if not group:
             await event.reply("组不存在")
             return
-        conv = conversation_of(event)
-        identity = await self._identity(event)
-        allowed = (
-            self._is_module_admin(event, identity)
-            or self._owns_group(group, identity)
-            or (
-                self._is_session_admin(event)
-                and self._in_group(group, conv.session_keys)
-            )
+        decision = await self.authority.decide(
+            event, Action.DIRECTION, group
         )
-        if not allowed:
+        if not decision.allowed:
             await event.reply("权限不足：仅创建者、组内管理员或模块管理员可设置方向")
             return
-        group = self.store.set_direction(gid, direction)
+        outcome = self.store.set_direction(gid, direction)
+        if outcome.status != "updated" or outcome.group is None:
+            await event.reply(f"操作失败：{outcome.detail or outcome.status}")
+            return
         tips = {
             "both": "双向转发",
             "in": "只接收（本组消息不外发）",
@@ -673,23 +530,21 @@ class Main(BaseModule):
         if not group:
             await event.reply("组不存在")
             return
-        identity = await self._identity(event)
-        if not (
-            self._is_master(event)
-            or self._is_module_admin(event, identity)
-            or self._owns_group(group, identity)
-        ):
+        decision = await self.authority.decide(event, Action.DELETE, group)
+        if not decision.allowed:
             await event.reply("权限不足：仅创建者、模块管理员或框架主人可删除")
             return
-        if not self.store.delete(gid):
-            await event.reply("删除失败，请查看日志")
+        outcome = self.store.delete(gid)
+        if outcome.status != "deleted":
+            await event.reply(f"删除失败：{outcome.detail or outcome.status}")
             return
         self.relay.forget_group(gid)
         await event.reply(f"互通组 {gid} 已删除")
 
     # ------------------------------------------------------------ 管理命令
     async def _cmd_global(self, event: Event, args):
-        if not self._is_master(event):
+        decision = await self.authority.decide(event, Action.GLOBAL)
+        if not decision.allowed:
             await event.reply("权限不足：仅框架主人可操作全局开关")
             return
         if not args or str(args[0]).lower() not in ("on", "off"):
@@ -720,9 +575,11 @@ class Main(BaseModule):
         return info.uid
 
     async def _cmd_admin(self, event: Event, args):
-        if not self._is_master(event):
+        decision = await self.authority.decide(event, Action.ADMIN)
+        if not decision.allowed:
             await event.reply("权限不足：仅框架主人可管理模块管理员")
             return
+        actor = decision.actor
         action = str(args[0]).lower() if args else "list"
         if action == "list":
             admins = self.store.admins()
@@ -737,9 +594,8 @@ class Main(BaseModule):
                 platform, user_id = self._split_admin_key(key)
                 uid = await self._resolve_admin_uid(platform, user_id)
             else:
-                identity = await self._identity(event)
-                key = f"{identity['platform']}:{identity['user_id']}"
-                uid = identity.get("uid", "")
+                key = actor.platform_key
+                uid = actor.identity.uid
             if action == "add":
                 self.store.add_admin(key, f"uid:{uid}" if uid else "")
                 await event.reply(
@@ -757,11 +613,8 @@ class Main(BaseModule):
         await event.reply("用法：/unichat admin add|del|list [platform:user_id]")
 
     async def _cmd_status(self, event: Event, args):
-        identity = await self._identity(event)
-        if not (
-            self._is_module_admin(event, identity)
-            or self._is_session_admin(event)
-        ):
+        decision = await self.authority.decide(event, Action.STATUS)
+        if not decision.allowed:
             await event.reply("权限不足：仅群主/管理员或模块管理员可查看状态")
             return
         cfg = self._cfg()

@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, Tuple
+from typing import Any, Dict, Tuple
 
 # 参与互通的接收类型（群组 / 频道类）
 SOURCE_KINDS = ("group", "channel", "guild", "thread")
@@ -206,19 +206,6 @@ def conversation_of(event: Any) -> Conversation:
         nickname=nickname,
         detail_type=detail_type,
     )
-
-
-def session_keys_of(event: Any) -> Tuple[str, ...]:
-    return conversation_of(event).session_keys
-
-
-def endpoint_matches(endpoint: Dict[str, Any], keys: Iterable[str]) -> bool:
-    """判断组内 endpoint 是否属于给定会话键集合。"""
-    wanted = {str(key) for key in keys if key}
-    if not wanted:
-        return False
-    candidates = endpoint_keys(endpoint)
-    return bool(wanted.intersection(candidates))
 
 
 def endpoint_keys(endpoint: Dict[str, Any]) -> Tuple[str, ...]:

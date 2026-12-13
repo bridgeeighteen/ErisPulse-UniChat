@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import time
 from collections import OrderedDict, deque
-from typing import Any, Callable, Dict, Iterable, List, Optional
+from enum import Enum
+from typing import Any, Callable, Dict, List, Optional
 
 from . import config as config_mod
 from .identity import (
@@ -22,13 +23,7 @@ from .identity import (
     identity_of as _identity_of,
     register_identity_resolver,
 )
-from .session import (
-    SOURCE_KINDS,
-    Conversation,
-    conversation_of,
-    endpoint_keys,
-    endpoint_matches,
-)
+from .session import SOURCE_KINDS, Conversation, conversation_of
 from .transport import Delivery, Target, Transport
 
 RECALL_TYPES = {
@@ -44,7 +39,17 @@ EDIT_TYPES = {"message_edit", "message_update", "channel_message_edit"}
 DEFAULT_SEGMENTS = ("text", "image", "audio", "video", "file")
 SEGMENT_LABELS = {"image": "图片", "audio": "语音", "video": "视频", "file": "文件"}
 
+
+class EventKind(Enum):
+    """事件进入 Relay 后的三条处理路径。"""
+
+    MESSAGE = "message"
+    RECALL = "recall"
+    EDIT = "edit"
+
+
 __all__ = [
+    "EventKind",
     "Relay",
     "SOURCE_KINDS",
     "identity_key",
@@ -92,26 +97,48 @@ class LoopGuard:
 
 
 class MsgMap:
-    """组内「源消息 → 已转发目标消息」映射（进程内内存，FIFO 淘汰）。"""
+    """组内「源会话 + 源消息 → 已转发目标消息」映射。
+
+    ``source_key`` 是来源 Conversation 的稳定键（``platform:target_id``）。
+    消息 ID 只在平台内唯一，同一个 Group 可以包含多个来源平台，因此不能
+    只用 ``gid + message_id`` 做键。
+    """
 
     def __init__(self, limit: int = 200):
         self.limit = max(10, int(limit or 200))
-        self._data: Dict[str, "OrderedDict[str, List[Dict[str, Any]]]"] = {}
+        self._data: Dict[
+            str, "OrderedDict[tuple[str, str], List[Dict[str, Any]]]"
+        ] = {}
 
-    def remember(self, gid: str, src_id: str, record: Dict[str, Any]) -> None:
+    @staticmethod
+    def _key(source_key: str, src_id: str) -> tuple[str, str]:
+        return str(source_key), str(src_id)
+
+    def remember(
+        self,
+        gid: str,
+        source_key: str,
+        src_id: str,
+        record: Dict[str, Any],
+    ) -> None:
         if not src_id or not record.get("message_id"):
             return
         bucket = self._data.setdefault(gid, OrderedDict())
-        bucket.setdefault(str(src_id), []).append(record)
+        bucket.setdefault(self._key(source_key, src_id), []).append(record)
         while len(bucket) > self.limit:
             bucket.popitem(last=False)
 
-    def targets(self, gid: str, src_id: str) -> List[Dict[str, Any]]:
-        return list(self._data.get(gid, {}).get(str(src_id), []))
+    def targets(
+        self, gid: str, source_key: str, src_id: str
+    ) -> List[Dict[str, Any]]:
+        return list(
+            self._data.get(gid, {}).get(self._key(source_key, src_id), [])
+        )
 
     def replace_record(
         self,
         gid: str,
+        source_key: str,
         src_id: str,
         old_record: Dict[str, Any],
         new_record: Dict[str, Any],
@@ -120,7 +147,7 @@ class MsgMap:
         bucket = self._data.get(gid)
         if not bucket:
             return
-        records = bucket.get(str(src_id))
+        records = bucket.get(self._key(source_key, src_id))
         if not records:
             return
         for index, record in enumerate(records):
@@ -131,10 +158,10 @@ class MsgMap:
                     records.pop(index)
                 return
 
-    def forget(self, gid: str, src_id: str) -> None:
+    def forget(self, gid: str, source_key: str, src_id: str) -> None:
         bucket = self._data.get(gid)
         if bucket:
-            bucket.pop(str(src_id), None)
+            bucket.pop(self._key(source_key, src_id), None)
 
     def forget_group(self, gid: str) -> None:
         self._data.pop(str(gid), None)
@@ -222,29 +249,43 @@ class Relay:
         self.limiter.forget(gid)
 
     # ------------------------------------------------------------- 主流程
+    @staticmethod
+    def classify(event: Any) -> Optional[EventKind]:
+        """把事件归入 message / recall / edit；命令事件返回 ``None``。"""
+        try:
+            if event.is_command():
+                return None
+        except Exception:
+            pass
+        if Relay.is_recall_event(event):
+            return EventKind.RECALL
+        if Relay._is_edit_event(event):
+            return EventKind.EDIT
+        return EventKind.MESSAGE
+
     async def process(self, event: Any, store: Any) -> bool:
         cfg = self.config_provider()
         if not config_mod.value(cfg, "enabled", True) or not store.global_enabled():
             return False
-        try:
-            if event.is_command():
-                return False
-        except Exception:
-            pass
+
+        kind = self.classify(event)
+        if kind is None:
+            return False
 
         conv = conversation_of(event)
-        if self._is_edit_event(event):
+        if kind is EventKind.EDIT:
             await self.sync_edit(event, store, cfg, conv)
+            return False
+        if kind is EventKind.RECALL:
+            await self.sync_recall(event, store, cfg, conv)
             return False
 
         if not conv.is_group_like or not conv.target_id:
             return False
 
-        gid = store.find_by_keys(conv.session_keys)
-        if not gid:
-            return False
-        group = store.get(gid)
-        if not group or not group.get("enabled", True):
+        membership = store.membership(conv)
+        group = membership.group
+        if not membership.active or group is None or not group.enabled:
             return False
 
         self_id = str(event.get_self_user_id() or "")
@@ -256,9 +297,11 @@ class Relay:
             conv.source_platform, conv.target_id, message_id
         ):
             return False
-        if not self._allows(group, conv.session_keys, as_source=True):
+        if membership.direction not in ("both", "out"):
             return False
-        if not self.limiter.allow(gid, config_mod.value(cfg, "rate_limit", 30)):
+        if not self.limiter.allow(
+            group.gid, config_mod.value(cfg, "rate_limit", 30)
+        ):
             self.stats["dropped"] += 1
             return False
 
@@ -268,10 +311,10 @@ class Relay:
 
         targets = [
             endpoint
-            for endpoint in group.get("endpoints", [])
-            if endpoint.get("status") == "active"
-            and not store.same_session(endpoint, conv.session_keys)
-            and self._allows(group, endpoint_keys(endpoint), as_source=False)
+            for endpoint in group.endpoints
+            if endpoint.is_active
+            and not endpoint.matches(conv.session_keys)
+            and group.direction_for(endpoint) in ("both", "in")
         ]
         if not targets:
             return False
@@ -288,35 +331,15 @@ class Relay:
                 continue
             sent += 1
             source_id = message_id or str(event.get_id() or "")
-            self.msgmap.remember(gid, source_id, delivery.as_record())
+            self.msgmap.remember(
+                group.gid, conv.stable_key, source_id, delivery.as_record()
+            )
             self.loop_guard.mark(
                 delivery.platform, delivery.target_id, delivery.message_id
             )
         if sent:
             self.stats["forwarded"] += 1
         return sent > 0
-
-    # --------------------------------------------------------- 方向与过滤
-    @staticmethod
-    def _direction_of(
-        group: Dict[str, Any], endpoint: Optional[Dict[str, Any]]
-    ) -> str:
-        endpoint = endpoint or {}
-        direction = str(
-            endpoint.get("direction") or group.get("direction") or "both"
-        ).lower()
-        return direction if direction in ("both", "in", "out") else "both"
-
-    def _allows(
-        self, group: Dict[str, Any], keys: Iterable[str], as_source: bool
-    ) -> bool:
-        endpoint = None
-        for candidate in group.get("endpoints", []):
-            if endpoint_matches(candidate, keys):
-                endpoint = candidate
-                break
-        direction = self._direction_of(group, endpoint)
-        return direction in (("both", "out") if as_source else ("both", "in"))
 
     @staticmethod
     def _clip(text: str, max_len: int) -> str:
@@ -436,11 +459,17 @@ class Relay:
     @staticmethod
     def _is_edit_event(event: Any) -> bool:
         detail = str(event.get_detail_type() or "").lower()
+        raw_type = str(event.get_raw_type() or "").lower()
+        sub_type = str(event.get("sub_type") or "").lower()
         if detail in EDIT_TYPES:
             return True
         if event.get("matrix_edit") or event.get("edited") is True:
             return True
         if str(event.get_id() or "").startswith("MESSAGE_UPDATE:"):
+            return True
+        # 语义型 detail_type（如 group_message_edit / channel_message_edited）
+        # 没有固定的 EDIT_TYPES 名，继续按关键词识别，保持通知路径兼容。
+        if any(word in f"{detail} {raw_type} {sub_type}" for word in ("edit", "update")):
             return True
         # 平台专有判断（Telegram / Matrix 等），有则用。
         for name in ("is_edited_message", "is_edited"):
@@ -495,15 +524,13 @@ class Relay:
         if not store.global_enabled():
             return None
         conv = conv or conversation_of(event)
-        gid = store.find_by_keys(conv.session_keys)
-        if not gid:
+        membership = store.membership(conv)
+        group = membership.group
+        if not membership.active or group is None or not group.enabled:
             return None
-        group = store.get(gid)
-        if not group or not group.get("enabled", True):
+        if membership.direction not in ("both", "out"):
             return None
-        if not self._allows(group, conv.session_keys, as_source=True):
-            return None
-        return conv, gid, group
+        return conv, membership
 
     async def sync_recall(
         self,
@@ -516,11 +543,13 @@ class Relay:
         context = self._sync_context(event, store, cfg, conv)
         if context is None:
             return
-        conv, gid, _ = context
+        conv, membership = context
         src_id = self.message_id_of(event)
         if not src_id:
             return
-        records = self.msgmap.targets(gid, src_id)
+        records = self.msgmap.targets(
+            membership.gid, conv.stable_key, src_id
+        )
         if not records:
             return
 
@@ -532,7 +561,7 @@ class Relay:
                     result.notice.target_id,
                     result.notice.message_id,
                 )
-        self.msgmap.forget(gid, src_id)
+        self.msgmap.forget(membership.gid, conv.stable_key, src_id)
         self.stats["recall"] += 1
 
     async def sync_edit(
@@ -546,11 +575,13 @@ class Relay:
         context = self._sync_context(event, store, cfg, conv)
         if context is None:
             return
-        _, gid, _ = context
+        conv, membership = context
         src_id = self.message_id_of(event)
         if not src_id:
             return
-        records = self.msgmap.targets(gid, src_id)
+        records = self.msgmap.targets(
+            membership.gid, conv.stable_key, src_id
+        )
         if not records:
             return
         text = self._edited_text(event, cfg)
@@ -566,7 +597,11 @@ class Relay:
                     result.resent.message_id,
                 )
                 self.msgmap.replace_record(
-                    gid, src_id, record, result.resent.as_record()
+                    membership.gid,
+                    conv.stable_key,
+                    src_id,
+                    record,
+                    result.resent.as_record(),
                 )
         self.stats["edit"] += 1
 
