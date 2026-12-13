@@ -1,6 +1,6 @@
 import unittest
 
-from EPUniChat.identity import IdentityResolver, default_resolver
+from UniChat.identity import IdentityResolver, default_resolver
 
 
 class FakeUniBind:

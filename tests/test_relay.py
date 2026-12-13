@@ -1,10 +1,10 @@
 import unittest
 from contextlib import contextmanager
 
-from EPUniChat.groups import GroupStore
-from EPUniChat.identity import IdentityResolver
-from EPUniChat.relay import Relay
-from EPUniChat.transport import Delivery, EditResult, RecallResult
+from UniChat.groups import GroupStore
+from UniChat.identity import IdentityResolver
+from UniChat.relay import Relay
+from UniChat.transport import Delivery, EditResult, RecallResult
 
 
 class FakeStorage:

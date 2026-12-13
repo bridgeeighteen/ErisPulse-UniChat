@@ -1,6 +1,6 @@
 import unittest
 
-from EPUniChat import config
+from UniChat import config
 
 
 class FakeConfigManager:

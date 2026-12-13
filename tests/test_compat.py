@@ -1,6 +1,6 @@
 import unittest
 
-from EPUniChat.compat import ensure_module_reload
+from UniChat.compat import ensure_module_reload
 
 
 class FakeManager:

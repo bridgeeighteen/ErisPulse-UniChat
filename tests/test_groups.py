@@ -1,7 +1,7 @@
 import unittest
 from contextlib import contextmanager
 
-from EPUniChat.groups import GroupStore
+from UniChat.groups import GroupStore
 
 
 class FakeStorage:

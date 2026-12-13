@@ -1,6 +1,6 @@
 import unittest
 
-from EPUniChat.auth import authorize
+from UniChat.auth import authorize
 
 
 class FakeRequest:

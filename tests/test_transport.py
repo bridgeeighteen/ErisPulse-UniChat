@@ -1,6 +1,6 @@
 import unittest
 
-from EPUniChat.transport import Delivery, Target, Transport
+from UniChat.transport import Delivery, Target, Transport
 
 
 class FakeSendBase:

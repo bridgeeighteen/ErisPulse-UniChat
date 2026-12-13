@@ -1,6 +1,6 @@
 import unittest
 
-from EPUniChat.session import conversation_of, endpoint_keys
+from UniChat.session import conversation_of, endpoint_keys
 
 
 class FakeEvent(dict):

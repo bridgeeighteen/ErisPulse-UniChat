@@ -31,10 +31,10 @@ unibind = ["ErisPulse-UniBind>=1.0.0"]
 Homepage = "https://pypi.org/project/ErisPulse-UniChat/"
 
 [project.entry-points."erispulse.module"]
-UniChat = "EPUniChat:Main"
+UniChat = "UniChat:Main"
 
 [tool.setuptools]
-packages = ["EPUniChat"]
+packages = ["UniChat"]
 
 [tool.setuptools.package-data]
-EPUniChat = ["py.typed"]
+UniChat = ["py.typed"]

@@ -157,7 +157,7 @@ UniBind 的 `/bind.force` 会改写事件中的 `platform` / `user_id`，并把�
 需要自定义身份来源时，可在自己的模块里注册解析器：
 
 ```python
-from EPUniChat.relay import register_identity_resolver
+from UniChat.relay import register_identity_resolver
 
 @register_identity_resolver
 async def my_resolver(platform: str, user_id: str):

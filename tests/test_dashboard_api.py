@@ -2,8 +2,8 @@ import time
 import unittest
 from contextlib import contextmanager
 
-from EPUniChat import dashboard
-from EPUniChat.groups import GroupStore
+from UniChat import dashboard
+from UniChat.groups import GroupStore
 
 
 class Storage:
