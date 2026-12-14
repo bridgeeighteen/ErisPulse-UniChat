@@ -26,7 +26,7 @@ VERSION = __version__
 
 
 class Main(BaseModule):
-    """跨平台会话互通（UniChat）。"""
+    """网际互通（UniChat）。"""
 
     ConfigClass = UniChatConfig
 
@@ -69,7 +69,7 @@ class Main(BaseModule):
     def get_meta():
         meta = {
             "name": "UniChat",
-            "description": "通用的 ErisPulse 适配器消息互联模块",
+            "description": "网际互通，通用的 ErisPulse 适配器消息互联模块",
             "version": VERSION,
             "author": "The Bridge Eighteen Community",
             "homepage": "https://pypi.org/project/ErisPulse-UniChat/",
@@ -131,7 +131,7 @@ class Main(BaseModule):
 
     # ------------------------------------------------------------ 注册入口
     def _register_commands(self):
-        @command(["unichat", "uc"], help="跨平台会话互通（/unichat help 查看用法）")
+        @command(["unichat", "uc"], help="网际互通（/unichat help 查看用法）")
         async def unichat_command(event: Event):
             try:
                 await self._dispatch_command(event)
@@ -237,7 +237,7 @@ class Main(BaseModule):
 
     def _help_text(self) -> str:
         return (
-            "UniChat 跨平台会话互通\n"
+            "欢迎使用网际互通！以下是所有可用的命令：\n"
             "/unichat create <名称>      创建互通组（返回 6 位组号）\n"
             "/unichat join <组号>        申请加入（群主/管理员）\n"
             "/unichat approve <组号> <序号>  审批加入\n"
@@ -282,10 +282,10 @@ class Main(BaseModule):
         conv = conversation_of(event)
         decision = await self.authority.decide(event, Action.CREATE)
         if not decision.allowed:
-            await event.reply("权限不足：仅群主/管理员或模块管理员可创建互通组")
+            await event.reply("权限不足：仅群主 / 管理员或模块管理员可创建互通组")
             return
         if not conv.is_group_like or not conv.target_id:
-            await event.reply("仅支持群组/频道类会话创建互通组")
+            await event.reply("仅支持群组 / 频道类会话创建互通组")
             return
         existing = decision.actor.membership
         if existing.gid:
@@ -295,7 +295,7 @@ class Main(BaseModule):
                 )
             else:
                 await event.reply(
-                    f"当前会话已在组 {existing.gid} 中，请先 /unichat leave"
+                    f"当前会话已在组 {existing.gid} 中，请先使用 /unichat leave 离开"
                 )
             return
         if not args:
@@ -315,7 +315,7 @@ class Main(BaseModule):
         group = outcome.group
         await event.reply(
             f"互通组已创建：{group.gid}（{name}）\n"
-            f"其他会话可发送 /unichat join {group.gid} 申请加入"
+            f"目标会话可发送 /unichat join {group.gid} 申请加入"
         )
 
     async def _cmd_join(self, event: Event, args):
@@ -325,10 +325,10 @@ class Main(BaseModule):
         conv = conversation_of(event)
         decision = await self.authority.decide(event, Action.JOIN)
         if not decision.allowed:
-            await event.reply("权限不足：仅群主/管理员或模块管理员可申请加入")
+            await event.reply("权限不足：仅群主 / 管理员或模块管理员可申请加入")
             return
         if not conv.is_group_like or not conv.target_id:
-            await event.reply("仅支持群组/频道类会话加入互通组")
+            await event.reply("仅支持群组 / 频道类会话加入互通组")
             return
 
         gid = str(args[0])
@@ -339,7 +339,7 @@ class Main(BaseModule):
         existing = decision.actor.membership
         if existing.gid and existing.gid != gid:
             await event.reply(
-                f"当前会话已在/申请互通组 {existing.gid}，请先退出或等待审批"
+                f"当前会话已在 / 申请互通组 {existing.gid}，请先退出或等待审批"
             )
             return
         if existing.gid == gid:
@@ -347,7 +347,7 @@ class Main(BaseModule):
                 await event.reply(f"当前会话已在互通组 {gid} 中")
             else:
                 await event.reply(
-                    f"已提交申请，等待创建者审批：/unichat approve {gid} <序号>"
+                    f"已提交申请，等待审批。（互通组创建者可以使用 /unichat approve {gid} <序号> 通过申请 ）"
                 )
             return
 
@@ -368,8 +368,8 @@ class Main(BaseModule):
             await event.reply(f"已加入互通组 {group.gid}（{group.name}）")
         elif outcome.status == "pending" and group is not None:
             await event.reply(
-                f"已提交申请，等待创建者审批："
-                f"/unichat approve {group.gid} <序号>"
+                f"已提交申请，等待审批。"
+                f"互通组创建者可以使用 /unichat approve {gid} <序号> 通过申请。 "
             )
         elif group is not None:
             await event.reply(f"当前会话已在互通组 {group.gid} 中")
@@ -416,7 +416,7 @@ class Main(BaseModule):
     async def _cmd_leave(self, event: Event, args):
         decision = await self.authority.decide(event, Action.LEAVE)
         if not decision.allowed:
-            await event.reply("权限不足：仅群主/管理员或模块管理员可退出")
+            await event.reply("权限不足：仅群主 / 管理员或模块管理员可退出")
             return
         conv = conversation_of(event)
         outcome = self.store.leave(conv)

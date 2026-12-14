@@ -730,7 +730,7 @@ class GroupStore:
             return Outcome(
                 "conflict",
                 detail=(
-                    f"当前会话已在/申请互通组 {current.gid}，"
+                    f"当前会话已在 / 申请互通组 {current.gid}，"
                     "请先退出或等待审批"
                 ),
             )

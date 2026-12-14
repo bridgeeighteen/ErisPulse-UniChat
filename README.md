@@ -2,7 +2,7 @@
 
 <img src="https://raw.githubusercontent.com/ErisPulse/ErisPulse/main/.github/assets/ErisPulseLogo.png" width="160" alt="ErisPulse-UniChat" />
 
-# ErisPulse-UniChat
+# ErisPulse 网际互通（UniChat）
 
 **通用的 ErisPulse 适配器消息互联模块**
 
@@ -15,9 +15,13 @@
 
 </div>
 
-UniChat 是一个通用的 ErisPulse 适配器消息互联模块。使用它，你可以在保持自由即时通讯平台纯洁性的情况下使其与专有即时通讯平台打通，也可以实现不同即时通讯平台的互联互通。
+网际互通（UniChat）是一个通用的 ErisPulse 适配器消息互联模块。使用它，你可以在保持自由即时通讯平台纯洁性的情况下使其与专有即时通讯平台打通，也可以实现不同即时通讯平台的互联互通。
 
 本模块是十八桥社区维护的第三方模块。
+
+## 实例
+
+十八桥社区通过一台位于中国香港的服务器提供官方网际互通服务，它尚在公测阶段。你可以在 [Matrix 上的社区交流反馈群](https://matrix.to/#/#community:millions.bridge18.qzz.io)了解更多。
 
 ## 安装
 
@@ -107,7 +111,7 @@ require_approve = true
 3. **防回环**：过滤机器人自身消息，记录本模块发出的目标 `message_id`（TTL 600 秒）。
 4. **限流**：组级滑动窗口（默认 30 条/分钟），超限静默丢弃、不打扰用户。
 5. **段白名单**：默认仅 `text/image/audio/video/file`，剥离跨平台无效的 `mention`/`reply`，文本截断防刷屏；被过滤掉的消息不会用 `alt_message` 绕过白名单。
-6. **来源标注**：`[平台|统一昵称]` 前缀；未安装/未命中 UniBind 时回退平台昵称。
+6. **来源标注**：`[平台|统一昵称]` 前缀；未安装 / 未命中 UniBind 时回退平台昵称。
 7. **审批隔离**：待审批会话不属于组内成员，不能查看组详情、开关或方向。
 
 ## 编辑 / 撤回同步
@@ -120,7 +124,7 @@ require_approve = true
 
 ## 仪表板
 
-安装并加载[仪表板模块](https://pypi.org/project/ErisPulse-Dashboard/)后，侧边栏「工具」分组会出现「跨平台互通」一栏，可以在这里设置组开关、全局开关、审批、删除。
+安装并加载[仪表板模块](https://pypi.org/project/ErisPulse-Dashboard/)后，侧边栏「工具」分组会出现「网际互通管理」一栏，可以在这里设置组开关、全局开关、审批、删除。
 
 HTTP 接口（实际路径带模块前缀）：
 
@@ -137,13 +141,13 @@ HTTP 接口（实际路径带模块前缀）：
 
 - 配置了 `dashboard_token`：该令牌可执行读写；Dashboard 的 admin 令牌也可执行读写（方便内置视窗）。
 - 未配置 `dashboard_token`：读取接受任意有效 Dashboard 令牌；写入仅接受 Dashboard admin 令牌。
-- 没有 Dashboard 可借力且未配置令牌时：读取接受非空 Bearer，写入拒绝。此时请显式配置 `dashboard_token`。
-- Dashboard 的 viewer 只读密钥只能读取，不能执行开关、审批或删除。
-- 旧版 Dashboard 如果没有角色解析接口，写操作请显式配置 `dashboard_token`。
+- 没有仪表板可借力且未配置令牌时：读取接受非空 Bearer，写入拒绝。此时请显式配置 `dashboard_token`。
+- 仪表板的 viewer 只读密钥只能读取，不能执行开关、审批或删除。
+- 旧版仪表板如果没有角色解析接口，写操作请显式配置 `dashboard_token`。
 
 ## UniBind 集成
 
-`use_unibind = true` 时，UniChat 直接使用 UniBind 的公开接口：
+`use_unibind = true` 时，网际互通直接使用 UniBind 的公开接口：
 
 ```python
 aid = sdk.UniBind.resolve(platform, user_id)   # 统一身份 ID
@@ -152,7 +156,7 @@ user = sdk.UniBind.get_user(aid)               # {"aid", "name", ...}
 
 `aid` 会作为统一身份 `uid`，`user["name"]` 作为统一昵称。未安装、未绑定或查询失败时**自动降级**为平台昵称，不影响转发。
 
-UniBind 的 `/bind.force` 会改写事件中的 `platform` / `user_id`，并把原始身份放进 `unibind_original`。UniChat 使用原始平台做适配器路由和会话键，使用改写后的身份做展示，因此强制替换用户不会被丢弃。
+UniBind 的 `/bind.force` 会改写事件中的 `platform` / `user_id`，并把原始身份放进 `unibind_original`。网际互通使用原始平台做适配器路由和会话键，使用改写后的身份做展示，因此强制替换用户不会被丢弃。
 
 需要自定义身份来源时，可在自己的模块里注册解析器：
 
@@ -166,12 +170,16 @@ async def my_resolver(platform: str, user_id: str):
 
 注册方模块卸载时，resolver 会通过 ErisPulse 的 `on_cleanup` 自动移除，不会阻止模块回收。
 
-## 已知限制
+## 限制
 
-- 仅转发群组/频道类会话，私聊不参与互通。
+- 仅转发群组 / 频道类会话，私聊不参与互通。
 - 同平台跨群互通允许；平台账号能力差异（如某平台不支持 `Edit`/`Recall`）由降级策略兜底。
 - 消息映射、限流计数、身份缓存均为进程内状态，重启后重置（组配置、管理员名单、开关持久化在 `sdk.storage`）。
 - 线程会话的发送目标依赖适配器提供的 `thread_id`；未提供时可能退回父群/频道。
 - 群内 `owner`/`admin` 识别依赖适配器的 `get_sender_role()` 或原始 `sender.role`；缺失时仅模块管理员和主人可执行管理命令。
 - 媒体资源依赖目标平台的 URL 可达性；不可达时自动降级为纯文本占位。
 - 目标会话的发送账户在创建/加入组时记录；如果之后修改了 Bot 账户配置，需要重新加入组以刷新账户。
+
+## 许可证
+
+GNU 宽通用公共许可证第三版或任何以后版本。许可证副本见 [LICENSE](LICENSE) 和  [LICENSE-GPL](LICENSE-GPL)。

@@ -60,7 +60,7 @@ class UniChatConfig(BaseConfig):
     )
     drop_mentions: bool = field(
         default=True,
-        metadata=_description("剥离 mention / reply 段"),
+        metadata=_description("剥离 @ 和回复"),
     )
     max_text_len: int = field(
         default=2000,
@@ -68,7 +68,7 @@ class UniChatConfig(BaseConfig):
     )
     use_unibind: bool = field(
         default=True,
-        metadata=_description("尝试经 ErisPulse-UniBind 解析统一身份"),
+        metadata=_description("使用 UniBind 解析统一身份"),
     )
     require_approve: bool = field(
         default=True,
@@ -76,12 +76,12 @@ class UniChatConfig(BaseConfig):
     )
     msgmap_size: int = field(
         default=200,
-        metadata=_description("每组消息映射容量（编辑/撤回同步用）"),
+        metadata=_description("每组消息映射容量（编辑 / 撤回同步用）"),
     )
     dashboard_token: str = field(
         default="",
         metadata={
-            "description": "Dashboard API 令牌；为空时借用 Dashboard 登录令牌",
+            "description": "仪表板 API 令牌；为空时借用登录令牌",
             "secret": True,
         },
     )

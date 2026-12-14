@@ -36,19 +36,19 @@ CSS = """
 """
 
 HTML = """
-<h1 class="page-title">跨平台互通</h1>
-<p style="color:var(--tx-s);margin-bottom:16px">UniChat 互通组管理：开关、待审批与删除</p>
+<h1 class="page-title">网际互通管理</h1>
+<p style="color:var(--tx-s);margin-bottom:16px">在这里，你可以管理互通组的开关、审批与删除。</p>
 <div class="card">
   <div class="card-header">互通组</div>
   <div class="card-body">
     <div class="uc-toolbar">
       <button class="btn btn-primary" onclick="unichatRefresh()">刷新</button>
-      <button class="btn btn-secondary" onclick="unichatGlobal(true)">开启全局</button>
-      <button class="btn btn-secondary" onclick="unichatGlobal(false)">关闭全局</button>
-      <span class="uc-badge" id="unichat-global">全局：--</span>
+      <button class="btn btn-secondary" onclick="unichatGlobal(true)">全局开启</button>
+      <button class="btn btn-secondary" onclick="unichatGlobal(false)">全局关闭</button>
+      <span class="uc-badge" id="unichat-global">全局状态：--</span>
     </div>
     <div id="unichat-groups" style="color:var(--tx-s)">加载中...</div>
-    <div class="uc-hint">数据来自 /UniChat/api/*，需携带 Dashboard 令牌。</div>
+    <div class="uc-hint">在本界面操作时请一定三思，<strong>每一个动作都会影响同步</strong>！</div>
   </div>
 </div>
 """
@@ -82,7 +82,7 @@ async function unichatRefresh(){
   try {
     var data = await unichatApi('groups');
     var badge = document.getElementById('unichat-global');
-    if (badge) badge.textContent = '全局：' + (data.global ? '开' : '关');
+    if (badge) badge.textContent = '全局状态：' + (data.global ? '开' : '关');
     var groups = data.groups || [];
     if (!groups.length) { box.innerHTML = '<p>暂无互通组</p>'; return; }
     var rows = groups.map(function(g){
@@ -200,7 +200,7 @@ async def api_global(host, request):
         return _unauthorized()
     data = await _body(request)
     if not isinstance(data.get("enabled"), bool):
-        return {"error": "bad_request", "message": "enabled 必须是 bool"}, 400
+        return {"error": "bad_request", "message": "enabled 必须是布尔值"}, 400
     host.store.set_global(data["enabled"])
     return {"ok": True, "global": host.store.global_enabled()}
 
@@ -211,7 +211,7 @@ async def api_toggle(host, request):
     data = await _body(request)
     gid = str(data.get("gid") or "")
     if not isinstance(data.get("enabled"), bool):
-        return {"error": "bad_request", "message": "enabled 必须是 bool"}, 400
+        return {"error": "bad_request", "message": "enabled 必须是布尔值"}, 400
     outcome = host.store.toggle(gid, data["enabled"])
     if outcome.status == "not_found":
         return {"error": "not_found", "message": "组不存在"}, 404
@@ -275,8 +275,8 @@ def register_view(host) -> bool:
     try:
         dashboard.register_view(
             id=VIEW_ID,
-            title="跨平台互通",
-            title_en="UniChat",
+            title="网际互通管理",
+            title_en="Manage UniChat",
             icon_svg=ICON_SVG,
             html_content=HTML,
             js_content=JS,
@@ -286,7 +286,7 @@ def register_view(host) -> bool:
         )
         return True
     except Exception as exc:
-        host.logger.warning(f"注册 Dashboard 视窗失败: {exc}")
+        host.logger.warning(f"注册仪表板视窗失败: {exc}")
         return False
 
 

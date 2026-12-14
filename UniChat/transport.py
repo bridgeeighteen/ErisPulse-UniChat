@@ -2,7 +2,7 @@
 
 把「目标 + 消息段」翻译成 ErisPulse Send DSL 调用，并统一处理：
 
-- 适配器缺失 / Send 缺失（返回 ``None``，不再让 Relay 崩溃）
+- 适配器缺失 / Send 缺失（返回 ``None``，不让 Relay 崩溃）
 - 目标账户选择（``Using`` 使用目标 endpoint 记录的账户）
 - ``Raw_ob12`` 失败后的纯文本回退
 - 标准响应解析、message_id 提取
@@ -112,7 +112,7 @@ class Transport:
             return None
         send = getattr(adapter, "Send", None)
         if send is None:
-            self._warn(f"平台 {target.platform} 没有 Send 接口，跳过")
+            self._warn(f"平台 {target.platform} 没有发送（Send）接口，跳过")
             return None
         chain = send.Using(target.account_id) if target.account_id else send
         return chain.To(target.detail_type or "group", target.target_id)
