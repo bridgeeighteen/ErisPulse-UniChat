@@ -178,6 +178,27 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params["reason"], "撤回")
         self.assertNotIn("https://", params["reason"])
 
+    async def test_matrix_recall_falls_back_to_api_delete_message(self):
+        class MatrixApi:
+            def __init__(self):
+                self.deleted = []
+
+            async def delete_message(self, message_id, reason=""):
+                self.deleted.append((message_id, reason))
+                return {"status": "ok", "retcode": 0}
+
+        class MatrixAdapter:
+            def __init__(self):
+                self.Api = MatrixApi()
+
+        adapter = MatrixAdapter()
+        transport = Transport(FakeSdk(adapter))
+        delivery = Delivery("matrix", "group", "!room:example.org", "", "$ev2")
+        result = await transport.recall(delivery)
+        self.assertTrue(result.recalled)
+        self.assertEqual(adapter.Api.deleted[0][0], "$ev2")
+        self.assertTrue(adapter.Api.deleted[0][1])
+
 
 if __name__ == "__main__":
     unittest.main()

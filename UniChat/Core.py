@@ -157,6 +157,36 @@ class Main(BaseModule):
             except Exception as exc:
                 self.logger.error(f"通知处理失败: {exc}", exc_info=True)
 
+        # 兼容旧版云湖适配器：未识别的原始事件（如撤回通知）会以
+        # type="unknown" 上报，不会进入 message/notice 总线；这里监听通配
+        # 事件，只处理其中的撤回/编辑同步，避免重复处理普通消息。
+        adapter_bus = getattr(self.sdk, "adapter", None)
+        register = getattr(adapter_bus, "on", None)
+        if callable(register):
+            try:
+                @register("*")
+                async def unichat_unhandled_event(raw_event):
+                    try:
+                        event = (
+                            raw_event
+                            if hasattr(raw_event, "get_detail_type")
+                            else Event(dict(raw_event) if isinstance(raw_event, dict) else raw_event)
+                        )
+                        event_type = str(event.get("type") or "").lower()
+                        if event_type in ("message", "notice", "meta", "request"):
+                            return
+                        kind = Relay.classify(event)
+                        if kind is EventKind.RECALL:
+                            await self.relay.sync_recall(event, self.store)
+                        elif kind is EventKind.EDIT:
+                            await self.relay.sync_edit(event, self.store)
+                    except Exception as exc:
+                        self.logger.error(
+                            f"未分类事件处理失败: {exc}", exc_info=True
+                        )
+            except Exception as exc:
+                self.logger.debug(f"注册通配事件监听失败: {exc}")
+
     async def _handle_notice(self, event: Event):
         kind = Relay.classify(event)
         if kind is EventKind.RECALL:

@@ -129,10 +129,12 @@ def raw_receive_type(event: Any) -> str:
         lowered = value.strip().lower()
         if lowered in SOURCE_KINDS:
             return lowered
-        if lowered in ("private", "user", "bot"):
+        if lowered in ("private", "user", "bot", "1", "3"):
             return "private"
         if lowered == "channel":
             return "channel"
+        if lowered == "2":
+            return "group"
     if isinstance(value, int) and not isinstance(value, bool):
         # 云湖 chat_type：1=用户 2=群聊 3=机器人会话
         if value == 2:
@@ -179,6 +181,29 @@ def _infer_receive_type(event: Any, platform: str) -> str:
     raw_type = raw_receive_type(event)
     if raw_type:
         return raw_type
+    # 语义型通知（撤回/编辑）常带发送者 user_id，但目标群/频道 ID 可能只
+    # 存在于原始载荷或 chatId 等平台字段中；先判断非私聊目标，避免被
+    # user_id 误判为 private 导致稳定会话键不匹配。
+    for field, receive_type in _ID_FIELDS[:-1]:
+        if _event_get(event, field):
+            return receive_type
+    for key in (
+        "group_id",
+        "groupId",
+        "chatId",
+        "chat_id",
+        "recvId",
+        "recv_id",
+        "room_id",
+        "matrix_room_id",
+        "channel_id",
+        "channelId",
+    ):
+        value = _event_get(event, key)
+        if value in (None, ""):
+            value = find_raw_field(event, key)
+        if value not in (None, ""):
+            return "channel" if "channel" in key.lower() else "group"
     for field, receive_type in _ID_FIELDS:
         if _event_get(event, field):
             return receive_type
@@ -218,17 +243,10 @@ def _target_id(event: Any, receive_type: str, detail_type: str, platform: str) -
     except Exception:
         pass
 
-    value = _get_method(event, "get_target_id", "")
-    if value:
-        return str(value)
-
-    for field, _ in _ID_FIELDS:
-        value = _event_get(event, field)
-        if value:
-            return str(value)
-
-    # 兼容仅保留原始载荷的语义通知（如云湖未知事件包装）：从
-    # {platform}_raw 中恢复会话目标 ID。
+    # 兼容语义通知（撤回/编辑）与未知事件包装：撤回通知可能带发送者
+    # user_id，而真正的群/频道目标只存在于 chatId/chat_id 或平台原始
+    # 载荷中；必须在 Event.get_target_id() 之前读取，避免被 user_id
+    # 误判为私聊目标。
     if detail_type == "thread" or receive_type == "thread":
         raw_keys = ("thread_id", "threadId", "root_id", "rootId")
     else:
@@ -238,16 +256,29 @@ def _target_id(event: Any, receive_type: str, detail_type: str, platform: str) -
                 "groupId",
                 "chatId",
                 "chat_id",
+                "recvId",
+                "recv_id",
                 "room_id",
                 "matrix_room_id",
                 "channel_id",
             ),
-            "channel": ("channel_id", "channelId", "chat_id", "chatId", "room_id"),
+            "channel": (
+                "channel_id",
+                "channelId",
+                "chat_id",
+                "chatId",
+                "recvId",
+                "recv_id",
+                "room_id",
+            ),
             "guild": ("guild_id", "guildId", "chat_id", "chatId"),
             "thread": ("thread_id", "threadId"),
-            "private": ("user_id", "userId", "chat_id", "chatId"),
-            "user": ("user_id", "userId", "chat_id", "chatId"),
-        }.get(receive_type, ("group_id", "chatId", "chat_id", "room_id"))
+            "private": ("user_id", "userId", "chat_id", "chatId", "recvId", "recv_id"),
+            "user": ("user_id", "userId", "chat_id", "chatId", "recvId", "recv_id"),
+        }.get(
+            receive_type,
+            ("group_id", "chatId", "chat_id", "recvId", "recv_id", "room_id"),
+        )
     for key in raw_keys:
         value = _event_get(event, key)
         if value not in (None, ""):
@@ -255,6 +286,15 @@ def _target_id(event: Any, receive_type: str, detail_type: str, platform: str) -
     value = find_raw_field(event, raw_keys)
     if value:
         return str(value)
+
+    value = _get_method(event, "get_target_id", "")
+    if value:
+        return str(value)
+
+    for field, _ in _ID_FIELDS:
+        value = _event_get(event, field)
+        if value:
+            return str(value)
     return ""
 
 

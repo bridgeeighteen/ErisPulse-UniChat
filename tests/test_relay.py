@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from UniChat.groups import GroupStore
 from UniChat.identity import Identity, IdentityResolver
 from UniChat.relay import EventKind, Relay
-from UniChat.session import Conversation
+from UniChat.session import Conversation, conversation_of
 from UniChat.transport import Delivery, EditResult, RecallResult
 
 
@@ -387,6 +387,68 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn("https://", fallback)
         self.assertIn("图片", fallback)
+
+    async def test_recall_event_with_raw_group_chat_id_matches_session(self):
+        recall = FakeEvent(
+            platform="yunhu",
+            detail_type="message_delete",
+            user_id="sender-1",
+            message_id="src-1",
+            yunhu_raw_type="recall_msg",
+            yunhu_raw={
+                "data": {
+                    "msg": {
+                        "chat_id": "1",
+                        "chat_type": "2",
+                        "sender": {"chat_id": "sender-1"},
+                    }
+                }
+            },
+        )
+        conv = conversation_of(recall)
+        self.assertEqual(conv.target_id, "1")
+        self.assertEqual(conv.stable_key, "yunhu:1")
+
+    async def test_recall_forwarded_message_from_target_syncs_back_to_source(self):
+        solo = self.store.create(
+            "rev", conversation("matrix", "!room:example.org", "bot-m", "u-m"),
+            identity("matrix:u-m"),
+        )
+        self.assertEqual(solo.status, "created", solo.detail)
+        joined = self.store.join(
+            solo.group.gid,
+            conversation("yunhu", "200", "bot-y", "u-y"),
+            identity("yunhu:u-y"),
+            False,
+        )
+        self.assertEqual(joined.status, "active", joined.detail)
+        source = self.message(
+            platform="matrix",
+            detail_type="group",
+            group_id="!room:example.org",
+            user_id="u-m",
+            message_id="$src-m",
+        )
+        self.assertTrue(await self.relay.process(source, self.store))
+        forwarded = self.transport.sent[0]
+        self.assertEqual(forwarded[0].platform, "yunhu")
+        # FakeTransport assigns m1; find actual delivery id from msgmap
+        origin_delivery_id = "m1"
+        recall = FakeEvent(
+            platform="yunhu",
+            detail_type="message_delete",
+            group_id="200",
+            message_id=origin_delivery_id,
+        )
+        await self.relay.sync_recall(recall, self.store)
+        self.assertTrue(
+            any(
+                d.platform == "matrix"
+                and d.target_id == "!room:example.org"
+                and d.message_id == "$src-m"
+                for d in self.transport.recalled
+            )
+        )
 
 
 if __name__ == "__main__":
