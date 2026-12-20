@@ -284,6 +284,14 @@ def _target_id(event: Any, receive_type: str, detail_type: str, platform: str) -
             receive_type,
             ("group_id", "chatId", "chat_id", "recvId", "recv_id", "room_id"),
         )
+    if receive_type in ("private", "user"):
+        # 云湖撤回/私聊事件可能在原始载荷里带 chat_id（群聊撤回时即使
+        # detail_type 被误标为 private，也必须用 chat_id 而不是发送者 user_id）。
+        raw_chat = find_raw_field(
+            event, ("chat_id", "chatId", "recv_id", "recvId")
+        )
+        if raw_chat not in (None, ""):
+            return str(raw_chat)
     for key in raw_keys:
         value = _event_get(event, key)
         if value not in (None, ""):

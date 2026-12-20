@@ -632,6 +632,8 @@ class Relay:
         if detail in RECALL_TYPES:
             return True
         for key in (
+            "is_recall",
+            "isRecall",
             "delete_time",
             "deleteTime",
             "msg_delete_time",

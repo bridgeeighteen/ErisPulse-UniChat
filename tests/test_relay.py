@@ -531,6 +531,92 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
+    async def test_yunhu_user_push_message_recall_payload_syncs(self):
+        solo = self.store.create(
+            "yh-user", conversation("yunhu_user", "300", "bot-yu", "u-y"),
+            identity("yunhu_user:u-y"),
+        )
+        self.assertEqual(solo.status, "created", solo.detail)
+        joined = self.store.join(
+            solo.group.gid,
+            conversation("matrix", "!room:example.org", "bot-m", "u-m"),
+            identity("matrix:u-m"),
+            False,
+        )
+        self.assertEqual(joined.status, "active", joined.detail)
+        message = self.message(
+            platform="yunhu_user",
+            group_id="300",
+            user_id="u-y",
+            message_id="src-yu",
+        )
+        self.assertTrue(await self.relay.process(message, self.store))
+
+        recall = FakeEvent(
+            platform="yunhu_user",
+            detail_type="private",
+            user_id="sender-yu",
+            message_id="src-yu",
+            yunhu_user_raw={
+                "info": {"cmd": "push_message"},
+                "data": {
+                    "msg": {
+                        "msg_id": "src-yu",
+                        "chat_id": "300",
+                        "sender": {"chat_id": "sender-yu"},
+                        "delete_time": 1760000000000,
+                    }
+                },
+            },
+        )
+        self.assertIs(Relay.classify(recall), EventKind.RECALL)
+        await self.relay.sync_recall(recall, self.store)
+        self.assertEqual(len(self.transport.recalled), 1)
+        self.assertEqual(self.transport.recalled[0].platform, "matrix")
+
+    async def test_yunhu_user_edit_notice_with_only_raw_content(self):
+        solo = self.store.create(
+            "yh-user-edit", conversation("yunhu_user", "301", "bot-yu", "u-y"),
+            identity("yunhu_user:u-y"),
+        )
+        self.assertEqual(solo.status, "created", solo.detail)
+        joined = self.store.join(
+            solo.group.gid,
+            conversation("matrix", "!room:example.org", "bot-m", "u-m"),
+            identity("matrix:u-m"),
+            False,
+        )
+        self.assertEqual(joined.status, "active", joined.detail)
+        message = self.message(
+            platform="yunhu_user",
+            group_id="301",
+            user_id="u-y",
+            message_id="src-yue",
+        )
+        self.assertTrue(await self.relay.process(message, self.store))
+
+        edit = FakeEvent(
+            platform="yunhu_user",
+            detail_type="message_edit",
+            message_id="src-yue",
+            yunhu_user_raw={
+                "info": {"cmd": "edit_message"},
+                "data": {
+                    "msg": {
+                        "msg_id": "src-yue",
+                        "chat_id": "301",
+                        "content_type": 1,
+                        "content": {"text": "云湖编辑后的内容"},
+                        "edit_time": 1760000000000,
+                    }
+                },
+            },
+        )
+        self.assertIs(Relay.classify(edit), EventKind.EDIT)
+        await self.relay.sync_edit(edit, self.store)
+        self.assertEqual(len(self.transport.edited), 1)
+        self.assertEqual(self.transport.edited[0][1], "云湖编辑后的内容")
+
 
 if __name__ == "__main__":
     unittest.main()
