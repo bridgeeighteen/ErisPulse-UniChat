@@ -23,8 +23,18 @@ from .identity import (
     identity_of as _identity_of,
     register_identity_resolver,
 )
-from .session import SOURCE_KINDS, Conversation, conversation_of
-from .transport import Delivery, Target, Transport
+from .session import (
+    SOURCE_KINDS,
+    Conversation,
+    conversation_of,
+    find_raw_field,
+)
+from .transport import (
+    Delivery,
+    Target,
+    Transport,
+    normalize_segment_data,
+)
 
 RECALL_TYPES = {
     "group_message_delete",
@@ -417,6 +427,8 @@ class Relay:
             data = dict(segment.get("data") or {})
             if seg_type == "text":
                 data["text"] = self._clip(str(data.get("text", "")), max_len)
+            else:
+                data = normalize_segment_data(seg_type, data)
             segments.append({"type": seg_type, "data": data})
 
         if not segments:
@@ -443,24 +455,65 @@ class Relay:
             if seg_type == "text":
                 parts.append(str(data.get("text", "")))
             elif seg_type in SEGMENT_LABELS:
-                value = (
-                    data.get("url")
-                    or data.get("file")
+                # 降级占位只保留类型/文件名，不带媒体 URL，避免被平台
+                # 自动识别为可点击链接。
+                name = str(
+                    data.get("file_name")
+                    or data.get("filename")
                     or data.get("name")
-                    or data.get("file_name")
                     or ""
+                ).strip()
+                if "://" in name:
+                    name = ""
+                parts.append(
+                    f"[{SEGMENT_LABELS[seg_type]}]{name}"
+                    if name
+                    else f"[{SEGMENT_LABELS[seg_type]}]"
                 )
-                parts.append(f"[{SEGMENT_LABELS[seg_type]}]{value}")
             else:
                 parts.append(f"[{seg_type}]")
         return "".join(parts)
 
     # ------------------------------------------------------- 编辑 / 撤回
     @staticmethod
+    def _semantic_types(event: Any) -> str:
+        """汇总事件各层的类型文本（含平台原始类型/原始载荷）。"""
+        parts = [
+            str(event.get_detail_type() or ""),
+            str(event.get_raw_type() or ""),
+            str(event.get("sub_type") or ""),
+        ]
+        for key in (
+            "raw_type",
+            "yunhu_raw_type",
+            "yunhu_user_raw_type",
+            "matrix_raw_type",
+            "eventType",
+            "cmd",
+        ):
+            try:
+                value = event.get(key)
+            except Exception:
+                value = None
+            if value:
+                parts.append(str(value))
+        try:
+            platform = str(event.get_platform() or "")
+        except Exception:
+            platform = ""
+        if platform:
+            value = event.get(f"{platform}_raw_type")
+            if value:
+                parts.append(str(value))
+        for key in ("eventType", "raw_type", "cmd"):
+            value = find_raw_field(event, key)
+            if value and isinstance(value, (str, int)):
+                parts.append(str(value))
+        return " ".join(parts).lower()
+
+    @staticmethod
     def _is_edit_event(event: Any) -> bool:
         detail = str(event.get_detail_type() or "").lower()
-        raw_type = str(event.get_raw_type() or "").lower()
-        sub_type = str(event.get("sub_type") or "").lower()
         if detail in EDIT_TYPES:
             return True
         if event.get("matrix_edit") or event.get("edited") is True:
@@ -469,7 +522,8 @@ class Relay:
             return True
         # 语义型 detail_type（如 group_message_edit / channel_message_edited）
         # 没有固定的 EDIT_TYPES 名，继续按关键词识别，保持通知路径兼容。
-        if any(word in f"{detail} {raw_type} {sub_type}" for word in ("edit", "update")):
+        text = Relay._semantic_types(event)
+        if any(word in text for word in ("edit", "update")):
             return True
         # 平台专有判断（Telegram / Matrix 等），有则用。
         for name in ("is_edited_message", "is_edited"):
@@ -488,11 +542,9 @@ class Relay:
     @staticmethod
     def is_recall_event(event: Any) -> bool:
         detail = str(event.get_detail_type() or "").lower()
-        raw_type = str(event.get_raw_type() or "").lower()
-        sub_type = str(event.get("sub_type") or "").lower()
         if detail in RECALL_TYPES:
             return True
-        text = f"{detail} {raw_type} {sub_type}"
+        text = Relay._semantic_types(event)
         return any(
             word in text
             for word in ("recall", "retract", "delete", "redaction")
@@ -505,11 +557,30 @@ class Relay:
             "target_message_id",
             "recall_message_id",
             "msg_id",
+            "msgId",
+            "messageId",
             "matrix_original_event_id",
             "matrix_redacted_event_id",
+            "redacts",
         ):
             if event.get(key):
                 return str(event[key])
+        raw_value = find_raw_field(
+            event,
+            (
+                "message_id",
+                "target_message_id",
+                "recall_message_id",
+                "msg_id",
+                "msgId",
+                "messageId",
+                "matrix_original_event_id",
+                "matrix_redacted_event_id",
+                "redacts",
+            ),
+        )
+        if raw_value:
+            return str(raw_value)
         raw_id = str(event.get_id() or "")
         for prefix in ("MESSAGE_UPDATE:", "MESSAGE_DELETE:", "MESSAGE_RECALL:"):
             if raw_id.startswith(prefix):

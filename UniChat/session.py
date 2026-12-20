@@ -32,12 +32,114 @@ _ID_FIELDS = (
 
 _SEND_TYPE_FALLBACK = {"private": "user", "user": "user"}
 
+_RAW_ROOT_KEYS = ("raw_event", "raw", "original_event")
+
 
 def _event_get(event: Any, key: str, default: Any = None) -> Any:
     try:
         return event.get(key, default)
     except Exception:
         return default
+
+
+def _raw_roots(event: Any):
+    """收集事件携带的平台原始数据（``{platform}_raw`` 等）根节点。"""
+    roots = []
+    seen_ids = set()
+
+    keys = list(_RAW_ROOT_KEYS)
+    try:
+        for key in event.keys():
+            if isinstance(key, str) and key.endswith("_raw") and key not in keys:
+                keys.append(key)
+    except Exception:
+        pass
+    try:
+        platform = str(event.get_platform() or "")
+    except Exception:
+        platform = str(_event_get(event, "platform", "") or "")
+    if platform:
+        raw_key = f"{platform}_raw"
+        if raw_key not in keys:
+            keys.append(raw_key)
+    elif isinstance(event, dict):
+        for key in event:
+            if isinstance(key, str) and key.endswith("_raw") and key not in keys:
+                keys.append(key)
+    for key in keys:
+        value = _event_get(event, key)
+        if isinstance(value, dict) and value and id(value) not in seen_ids:
+            seen_ids.add(id(value))
+            roots.append(value)
+    return roots
+
+
+def _iter_raw_dicts(root: Any, max_depth: int = 6):
+    """广度优先遍历原始数据中的字典，优先靠近根节点的字段。"""
+    queue = [(root, 0)]
+    visited = set()
+    while queue:
+        current, depth = queue.pop(0)
+        if not isinstance(current, dict) or id(current) in visited:
+            continue
+        visited.add(id(current))
+        yield current
+        if depth >= max_depth:
+            continue
+        for value in current.values():
+            if isinstance(value, dict):
+                queue.append((value, depth + 1))
+            elif isinstance(value, list):
+                for item in value[:20]:
+                    if isinstance(item, dict):
+                        queue.append((item, depth + 1))
+
+
+def find_raw_field(event: Any, keys, default: Any = None) -> Any:
+    """在平台原始事件中按字段名优先级查找非空值。
+
+    部分适配器（例如云湖）会把无法映射的通知包装成通用未知事件，
+    只在 ``{platform}_raw`` 中保留原始载荷。撤回/编辑同步需要从原始
+    载荷恢复目标会话和源消息 ID。
+    """
+    if isinstance(keys, str):
+        keys = (keys,)
+    for root in _raw_roots(event):
+        for node in _iter_raw_dicts(root):
+            for key in keys:
+                try:
+                    value = node.get(key)
+                except Exception:
+                    continue
+                if value not in (None, ""):
+                    return value
+    return default
+
+
+def raw_receive_type(event: Any) -> str:
+    """从原始事件的 chatType / chat_type 推断标准会话类型。"""
+    value = None
+    for key in ("chatType", "chat_type"):
+        value = _event_get(event, key)
+        if value not in (None, ""):
+            break
+    if value in (None, ""):
+        value = find_raw_field(event, ("chatType", "chat_type"))
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in SOURCE_KINDS:
+            return lowered
+        if lowered in ("private", "user", "bot"):
+            return "private"
+        if lowered == "channel":
+            return "channel"
+    if isinstance(value, int) and not isinstance(value, bool):
+        # 云湖 chat_type：1=用户 2=群聊 3=机器人会话
+        if value == 2:
+            return "group"
+        if value in (1, 3):
+            return "private"
+    return ""
 
 
 def _get_method(event: Any, name: str, default: Any = None) -> Any:
@@ -65,15 +167,18 @@ def _infer_receive_type(event: Any, platform: str) -> str:
     try:
         from ErisPulse.Core.Event import infer_receive_type
 
-        inferred = infer_receive_type(event, platform)
-        if inferred:
-            return str(inferred)
+        inferred = str(infer_receive_type(event, platform) or "")
+        if inferred in SOURCE_KINDS or inferred in ("private", "user"):
+            return inferred
     except Exception:
         pass
 
     detail = _as_str(_event_get(event, "detail_type", ""))
     if detail in SOURCE_KINDS or detail in ("private", "user"):
         return detail
+    raw_type = raw_receive_type(event)
+    if raw_type:
+        return raw_type
     for field, receive_type in _ID_FIELDS:
         if _event_get(event, field):
             return receive_type
@@ -121,6 +226,35 @@ def _target_id(event: Any, receive_type: str, detail_type: str, platform: str) -
         value = _event_get(event, field)
         if value:
             return str(value)
+
+    # 兼容仅保留原始载荷的语义通知（如云湖未知事件包装）：从
+    # {platform}_raw 中恢复会话目标 ID。
+    if detail_type == "thread" or receive_type == "thread":
+        raw_keys = ("thread_id", "threadId", "root_id", "rootId")
+    else:
+        raw_keys = {
+            "group": (
+                "group_id",
+                "groupId",
+                "chatId",
+                "chat_id",
+                "room_id",
+                "matrix_room_id",
+                "channel_id",
+            ),
+            "channel": ("channel_id", "channelId", "chat_id", "chatId", "room_id"),
+            "guild": ("guild_id", "guildId", "chat_id", "chatId"),
+            "thread": ("thread_id", "threadId"),
+            "private": ("user_id", "userId", "chat_id", "chatId"),
+            "user": ("user_id", "userId", "chat_id", "chatId"),
+        }.get(receive_type, ("group_id", "chatId", "chat_id", "room_id"))
+    for key in raw_keys:
+        value = _event_get(event, key)
+        if value not in (None, ""):
+            return str(value)
+    value = find_raw_field(event, raw_keys)
+    if value:
+        return str(value)
     return ""
 
 

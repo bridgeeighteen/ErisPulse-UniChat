@@ -131,6 +131,53 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result.edited)
         self.assertIsNotNone(result.resent)
 
+    async def test_send_normalizes_media_segment_aliases(self):
+        adapter = FakeAdapter()
+        transport = Transport(FakeSdk(adapter))
+        await transport.send(
+            Target("qq", "group", "42"),
+            [
+                {
+                    "type": "image",
+                    "data": {
+                        "file_id": "https://example.com/a.png",
+                        "url": "https://example.com/a.png",
+                        "file_name": "a.png",
+                    },
+                }
+            ],
+            "fallback",
+        )
+        segments = adapter.events[0][3]
+        data = segments[0]["data"]
+        self.assertEqual(data["file"], "https://example.com/a.png")
+        self.assertEqual(data["filename"], "a.png")
+
+    async def test_matrix_recall_uses_redact_api_with_sanitized_reason(self):
+        class MatrixAdapter:
+            def __init__(self):
+                self.calls = []
+
+            async def call_api(
+                self, endpoint, method="POST", _account_id=None, **params
+            ):
+                self.calls.append((endpoint, method, _account_id, params))
+                return {"status": "ok", "retcode": 0}
+
+        adapter = MatrixAdapter()
+        transport = Transport(FakeSdk(adapter))
+        delivery = Delivery("matrix", "group", "!room:example.org", "bot1", "$ev1")
+        result = await transport.recall(
+            delivery, reason="https://secret.example/x\n撤回"
+        )
+        self.assertTrue(result.recalled)
+        endpoint, method, account_id, params = adapter.calls[0]
+        self.assertEqual(method, "PUT")
+        self.assertEqual(account_id, "bot1")
+        self.assertIn("/rooms/!room:example.org/redact/$ev1/", endpoint)
+        self.assertEqual(params["reason"], "撤回")
+        self.assertNotIn("https://", params["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

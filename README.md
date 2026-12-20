@@ -116,9 +116,9 @@ require_approve = true
 
 ## 编辑 / 撤回同步
 
-- 撤回：识别 `group_message_delete` / `channel_message_delete` / `matrix_redaction` / 含 `recall`、`retract`、`delete`、`redaction` 的通知（含 Kook `sub_type`），查消息映射后逐目标 `Recall`；目标平台不支持时改发「（对方撤回了一条消息）」。
-- 编辑：识别 `detail_type == message_edit` / `message_update`、事件 id 前缀 `MESSAGE_UPDATE:`、`matrix_edit: true`、平台 `is_edited_message()` / `is_edited()`，逐目标 `Edit`；不支持时「撤回 + 重发（带 *（已编辑）* 标记）」。
-- 源消息 ID 支持 `message_id`、`target_message_id`、`recall_message_id`、`msg_id`、`matrix_original_event_id`、`matrix_redacted_event_id`。
+- 撤回：识别 `group_message_delete` / `channel_message_delete` / `matrix_redaction` / 含 `recall`、`retract`、`delete`、`redaction` 的通知（含 Kook `sub_type` 与云湖原始载荷），查消息映射后逐目标 `Recall`；Matrix 目标通过 redact API 删除并附带脱敏理由；目标平台不支持时改发「（对方撤回了一条消息）」。
+- 编辑：识别 `detail_type == message_edit` / `message_update`、事件 id 前缀 `MESSAGE_UPDATE:`、`matrix_edit: true`、平台 `is_edited_message()` / `is_edited()`，逐目标 `Edit`；不支持时「撤回 + 重发（带 *（已编辑）* 标记）」，Matrix 目标同样使用带脱敏理由的 redact API。
+- 源消息 ID 支持 `message_id`、`target_message_id`、`recall_message_id`、`msg_id`、`matrix_original_event_id`、`matrix_redacted_event_id`，并可从 `{platform}_raw` 原始载荷恢复。
 - 消息映射表为**进程内内存**（每组上限 `msgmap_size`，FIFO 淘汰），**重启后失效**，重启前已发出的消息不再同步编辑/撤回。
 - 编辑降级重发后会更新消息映射和防回环记录，后续编辑/撤回继续作用于新消息。
 
@@ -177,7 +177,7 @@ async def my_resolver(platform: str, user_id: str):
 - 消息映射、限流计数、身份缓存均为进程内状态，重启后重置（组配置、管理员名单、开关持久化在 `sdk.storage`）。
 - 线程会话的发送目标依赖适配器提供的 `thread_id`；未提供时可能退回父群/频道。
 - 群内 `owner`/`admin` 识别依赖适配器的 `get_sender_role()` 或原始 `sender.role`；缺失时仅模块管理员和主人可执行管理命令。
-- 媒体资源依赖目标平台的 URL 可达性；不可达时自动降级为纯文本占位。
+- 媒体段会补齐跨平台 `file` / `url` / `filename` 别名；带请求头的受保护媒体会优先在本地下载后以字节转发。仍不可达时降级为不含链接的纯文本占位。
 - 目标会话的发送账户在创建/加入组时记录；如果之后修改了 Bot 账户配置，需要重新加入组以刷新账户。
 
 ## 许可证

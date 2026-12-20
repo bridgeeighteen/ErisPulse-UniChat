@@ -315,6 +315,79 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.transport.recalled), 1)
         self.assertEqual(self.transport.recalled[0].platform, "telegram")
 
+    async def test_yunhu_raw_recall_syncs_to_matrix(self):
+        solo = self.store.create(
+            "yh", conversation("yunhu", "100", "bot-y"), identity("yunhu:u1")
+        )
+        self.assertEqual(solo.status, "created", solo.detail)
+        joined = self.store.join(
+            solo.group.gid,
+            conversation("matrix", "!room:example.org", "bot-m", "u2"),
+            identity("matrix:u2"),
+            False,
+        )
+        self.assertEqual(joined.status, "active", joined.detail)
+
+        message = self.message(
+            platform="yunhu",
+            group_id="100",
+            user_id="u1",
+            message_id="src-y",
+        )
+        self.assertTrue(await self.relay.process(message, self.store))
+
+        recall = FakeEvent(
+            platform="yunhu",
+            detail_type="yunhu.unrecognized_event",
+            yunhu_raw_type="message.delete",
+            yunhu_raw={
+                "header": {"eventType": "message.delete"},
+                "event": {
+                    "chat": {"chatId": "100", "chatType": "group"},
+                    "message": {"msgId": "src-y"},
+                    "sender": {"senderId": "u1"},
+                },
+            },
+        )
+        self.assertIs(Relay.classify(recall), EventKind.RECALL)
+        await self.relay.sync_recall(recall, self.store)
+        self.assertEqual(len(self.transport.recalled), 1)
+        self.assertEqual(self.transport.recalled[0].platform, "matrix")
+        self.assertEqual(self.transport.recalled[0].message_id, "m1")
+
+    async def test_image_segment_is_normalized_and_fallback_has_no_link(self):
+        event = self.message(
+            message=[
+                {
+                    "type": "image",
+                    "data": {
+                        "file_id": "https://cdn.example/a.png",
+                        "url": "https://cdn.example/a.png",
+                        "file_name": "a.png",
+                    },
+                }
+            ]
+        )
+        self.assertTrue(await self.relay.process(event, self.store))
+        segments = self.transport.sent[0][1]
+        image = [seg for seg in segments if seg["type"] == "image"][0]
+        self.assertEqual(image["data"]["file"], "https://cdn.example/a.png")
+        self.assertEqual(image["data"]["filename"], "a.png")
+
+        fallback = Relay._fallback_text(
+            [
+                {
+                    "type": "image",
+                    "data": {
+                        "url": "https://cdn.example/a.png",
+                        "file_name": "a.png",
+                    },
+                }
+            ]
+        )
+        self.assertNotIn("https://", fallback)
+        self.assertIn("图片", fallback)
+
 
 if __name__ == "__main__":
     unittest.main()
