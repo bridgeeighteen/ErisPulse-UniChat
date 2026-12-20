@@ -28,6 +28,7 @@ from .session import (
     Conversation,
     conversation_of,
     find_raw_field,
+    iter_raw_dicts,
 )
 from .transport import (
     Delivery,
@@ -165,6 +166,17 @@ class MsgMap:
         return dict(
             self._sources.get(self._source_key(gid, source_key, src_id)) or {}
         )
+
+    def update_source(
+        self,
+        gid: str,
+        source_key: str,
+        src_id: str,
+        new_record: Dict[str, Any],
+    ) -> None:
+        key = self._source_key(gid, source_key, src_id)
+        if key in self._sources and new_record.get("message_id"):
+            self._sources[key] = dict(new_record)
 
     def origins_for_target(
         self,
@@ -580,6 +592,21 @@ class Relay:
             return True
         if str(event.get_id() or "").startswith("MESSAGE_UPDATE:"):
             return True
+        for key in (
+            "edit_time",
+            "editTime",
+            "update_time",
+            "updateTime",
+            "msg_update_time",
+            "msgUpdateTime",
+            "modify_time",
+            "modifyTime",
+        ):
+            try:
+                if int(find_raw_field(event, key) or 0) > 0:
+                    return True
+            except (TypeError, ValueError):
+                pass
         # 语义型 detail_type（如 group_message_edit / channel_message_edited）
         # 没有固定的 EDIT_TYPES 名，继续按关键词识别，保持通知路径兼容。
         text = Relay._semantic_types(event)
@@ -604,6 +631,17 @@ class Relay:
         detail = str(event.get_detail_type() or "").lower()
         if detail in RECALL_TYPES:
             return True
+        for key in (
+            "delete_time",
+            "deleteTime",
+            "msg_delete_time",
+            "msgDeleteTime",
+        ):
+            try:
+                if int(find_raw_field(event, key) or 0) > 0:
+                    return True
+            except (TypeError, ValueError):
+                pass
         text = Relay._semantic_types(event)
         return any(
             word in text
@@ -764,10 +802,75 @@ class Relay:
         records = self.msgmap.targets(
             membership.gid, conv.stable_key, src_id
         )
+        origins = []
         if not records:
-            return
+            # 目标平台上编辑的是本模块转发过去的消息：反向定位原始消息
+            # 与其它转发目标并同步编辑。
+            origins = self.msgmap.origins_for_target(
+                membership.gid,
+                conv.source_platform,
+                conv.target_id,
+                src_id,
+            )
+            if not origins:
+                return
         text = self._edited_text(event, cfg)
         if not text:
+            return
+
+        if origins:
+            changed = False
+            for origin_key, origin_id in origins:
+                source = self.msgmap.source_record(
+                    membership.gid, origin_key, origin_id
+                )
+                if source.get("message_id"):
+                    result = await self.transport.edit(
+                        Delivery.from_record(source), text
+                    )
+                    if result.resent is not None:
+                        self.loop_guard.mark(
+                            result.resent.platform,
+                            result.resent.target_id,
+                            result.resent.message_id,
+                        )
+                        self.msgmap.update_source(
+                            membership.gid,
+                            origin_key,
+                            origin_id,
+                            result.resent.as_record(),
+                        )
+                    changed = True
+                for record in self.msgmap.targets(
+                    membership.gid, origin_key, origin_id
+                ):
+                    if (
+                        str(record.get("platform") or "")
+                        == conv.source_platform
+                        and str(record.get("target_id") or "")
+                        == conv.target_id
+                        and str(record.get("message_id") or "") == src_id
+                    ):
+                        continue
+                    result = await self.transport.edit(
+                        Delivery.from_record(record), text
+                    )
+                    if result.resent is not None:
+                        self.loop_guard.mark(
+                            result.resent.platform,
+                            result.resent.target_id,
+                            result.resent.message_id,
+                        )
+                        self.msgmap.replace_record(
+                            membership.gid,
+                            origin_key,
+                            origin_id,
+                            record,
+                            result.resent.as_record(),
+                        )
+                    changed = True
+            if changed:
+                self.stats["edit"] += 1
             return
 
         for record in records:
@@ -787,6 +890,43 @@ class Relay:
                 )
         self.stats["edit"] += 1
 
+    @classmethod
+    def _raw_value_text(cls, value: Any) -> str:
+        if isinstance(value, str):
+            return value.strip()
+        if isinstance(value, dict):
+            for key in ("text", "body", "markdown", "html", "content"):
+                if key in value:
+                    text = cls._raw_value_text(value.get(key))
+                    if text:
+                        return text
+        return ""
+
+    @classmethod
+    def _raw_edited_text(cls, event: Any) -> str:
+        nodes = list(iter_raw_dicts(event))
+        for keys in (
+            (
+                "new_text",
+                "edited_text",
+                "new_content",
+                "newContent",
+                "m.new_content",
+                "new_message",
+                "newMessage",
+                "updated_content",
+                "updatedContent",
+            ),
+            ("content", "text"),
+        ):
+            for node in nodes:
+                for key in keys:
+                    if key in node:
+                        text = cls._raw_value_text(node.get(key))
+                        if text:
+                            return text
+        return ""
+
     def _edited_text(self, event: Any, cfg: Any) -> str:
         try:
             max_len = int(config_mod.value(cfg, "max_text_len", 2000) or 0)
@@ -798,6 +938,8 @@ class Relay:
             or event.get("ideaura_new_content")
             or ""
         ).strip()
+        if not text:
+            text = self._raw_edited_text(event)
         if not text:
             raw = event.get_message() or []
             if isinstance(raw, list):

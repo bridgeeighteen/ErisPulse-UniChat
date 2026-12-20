@@ -95,6 +95,12 @@ def _iter_raw_dicts(root: Any, max_depth: int = 6):
                         queue.append((item, depth + 1))
 
 
+def iter_raw_dicts(event: Any):
+    """遍历事件原始载荷中的全部字典（靠近根节点的优先）。"""
+    for root in _raw_roots(event):
+        yield from _iter_raw_dicts(root)
+
+
 def find_raw_field(event: Any, keys, default: Any = None) -> Any:
     """在平台原始事件中按字段名优先级查找非空值。
 
@@ -104,15 +110,14 @@ def find_raw_field(event: Any, keys, default: Any = None) -> Any:
     """
     if isinstance(keys, str):
         keys = (keys,)
-    for root in _raw_roots(event):
-        for node in _iter_raw_dicts(root):
-            for key in keys:
-                try:
-                    value = node.get(key)
-                except Exception:
-                    continue
-                if value not in (None, ""):
-                    return value
+    for node in iter_raw_dicts(event):
+        for key in keys:
+            try:
+                value = node.get(key)
+            except Exception:
+                continue
+            if value not in (None, ""):
+                return value
     return default
 
 

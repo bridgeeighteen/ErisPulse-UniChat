@@ -117,7 +117,7 @@ require_approve = true
 ## 编辑 / 撤回同步
 
 - 撤回：识别 `group_message_delete` / `channel_message_delete` / `matrix_redaction` / 含 `recall`、`retract`、`delete`、`redaction` 的通知（含 Kook `sub_type`、旧版云湖适配器的 `unknown` 事件与云湖原始载荷），查消息映射后逐目标 `Recall`；Matrix 目标通过 redact API 删除并附带脱敏理由；也支持目标平台上撤回已转发消息时反向同步撤回原始消息；目标平台不支持时改发「（对方撤回了一条消息）」。
-- 编辑：识别 `detail_type == message_edit` / `message_update`、事件 id 前缀 `MESSAGE_UPDATE:`、`matrix_edit: true`、平台 `is_edited_message()` / `is_edited()`，逐目标 `Edit`；不支持时「撤回 + 重发（带 *（已编辑）* 标记）」，Matrix 目标同样使用带脱敏理由的 redact API。
+- 编辑：识别 `detail_type == message_edit` / `message_update`、事件 id 前缀 `MESSAGE_UPDATE:`、`matrix_edit: true`、平台 `is_edited_message()` / `is_edited()`，逐目标 `Edit`；不支持时「撤回 + 重发（带 *（已编辑）* 标记）」，Matrix 目标同样使用带脱敏理由的 redact API。编辑后的文本可从原始载荷（如云湖 `data.msg.content.text`）恢复，目标平台上编辑已转发消息也会反向同步。
 - 源消息 ID 支持 `message_id`、`target_message_id`、`recall_message_id`、`msg_id`、`matrix_original_event_id`、`matrix_redacted_event_id`，并可从 `{platform}_raw` 原始载荷中的 `chatId`/`chat_id`、`msgId`/`msg_id` 恢复目标会话与源消息 ID。
 - 消息映射表为**进程内内存**（每组上限 `msgmap_size`，FIFO 淘汰），**重启后失效**，重启前已发出的消息不再同步编辑/撤回。
 - 编辑降级重发后会更新消息映射和防回环记录，后续编辑/撤回继续作用于新消息。
