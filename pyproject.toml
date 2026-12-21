@@ -26,9 +26,10 @@ classifiers = [
 
 [project.optional-dependencies]
 unibind = ["ErisPulse-UniBind>=1.0.0"]
+matrixadapter = ["ErisPulse-MatrixAdapter>=4.7.0"]
 
 [project.urls]
-Homepage = "https://pypi.org/project/ErisPulse-UniChat/"
+Homepage = "https://codeberg.org/bridgeeighteen/ErisPulse-UniChat"
 
 [project.entry-points."erispulse.module"]
 UniChat = "UniChat:Main"

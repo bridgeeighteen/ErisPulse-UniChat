@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import inspect
 import re
-import uuid
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
@@ -364,88 +363,26 @@ class Transport:
         return self._delivery(target, result)
 
     # ------------------------------------------------------------ recall
-    async def _matrix_recall(
-        self,
-        target: Target,
-        delivery: Delivery,
-        reason: str,
-    ) -> bool:
-        """通过 Matrix redact API 删除消息，并在请求体中附带脱敏理由。
-
-        Matrix 适配器的 Send DSL 没有 ``Recall``，而 ``m.room.redaction``
-        需要 room_id + event_id；这里直接调用 Client-Server redact 端点，
-        保证跨平台撤回能真正删除 Matrix 消息。
-        """
-        adapter = self._adapter(target.platform)
-        if adapter is None or not delivery.message_id or not target.target_id:
-            return False
-        reason = sanitize_reason(reason, MATRIX_RECALL_REASON)
-        msg_id = delivery.message_id
-
-        call_api = self._method(adapter, "call_api")
-        if callable(call_api):
-            endpoint = (
-                f"/_matrix/client/v3/rooms/{target.target_id}"
-                f"/redact/{msg_id}/{uuid.uuid4().hex}"
-            )
-            kwargs: Dict[str, Any] = {"method": "PUT", "reason": reason}
-            if target.account_id:
-                try:
-                    params = inspect.signature(call_api).parameters
-                except (TypeError, ValueError):
-                    params = {}
-                # MatrixAdapter.call_api 使用 _account_id，也兼容标准 account_id
-                if "_account_id" in params:
-                    kwargs["_account_id"] = target.account_id
-                elif "account_id" in params:
-                    kwargs["account_id"] = target.account_id
-            try:
-                result = await call_api(endpoint, **kwargs)
-                if result is not None and self._ok(result):
-                    return True
-            except Exception as exc:
-                self._debug(
-                    f"Matrix redact 失败 {target.target_id}/{msg_id}: {exc}"
-                )
-
-        api = self._method(adapter, "Api")
-        if api is not None:
-            if target.account_id:
-                using = self._method(api, "Using")
-                if callable(using):
-                    try:
-                        api = using(target.account_id)
-                    except Exception:
-                        pass
-            delete_message = self._method(api, "delete_message")
-            if callable(delete_message):
-                try:
-                    if self._accepts_keyword(delete_message, "reason"):
-                        result = await delete_message(msg_id, reason=reason)
-                    else:
-                        result = await delete_message(msg_id)
-                    if result is not None and self._ok(result):
-                        return True
-                except Exception as exc:
-                    self._debug(
-                        f"Matrix Api.delete_message 失败 "
-                        f"{target.target_id}/{msg_id}: {exc}"
-                    )
-        return False
-
     async def _try_recall(self, delivery: Delivery, reason: str) -> bool:
         if not delivery.message_id:
             return False
         target = delivery.to_target()
-        if target.platform.lower() == "matrix":
-            if await self._matrix_recall(target, delivery, reason):
-                return True
-
         chain = self._chain(target)
         recall = self._method(chain, "Recall") if chain is not None else None
         if callable(recall):
             try:
-                result = await recall(delivery.message_id)
+                if (
+                    target.platform.lower() == "matrix"
+                    and self._accepts_keyword(recall, "reason")
+                ):
+                    result = await recall(
+                        delivery.message_id,
+                        reason=sanitize_reason(
+                            reason, MATRIX_RECALL_REASON
+                        ),
+                    )
+                else:
+                    result = await recall(delivery.message_id)
                 if result is not None and self._ok(result):
                     return True
             except Exception as exc:

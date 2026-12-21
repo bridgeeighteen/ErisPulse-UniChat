@@ -120,17 +120,10 @@ class MsgMap:
         self._data: Dict[
             str, "OrderedDict[tuple[str, str], List[Dict[str, Any]]]"
         ] = {}
-        self._sources: Dict[tuple[str, str, str], Dict[str, Any]] = {}
 
     @staticmethod
     def _key(source_key: str, src_id: str) -> tuple[str, str]:
         return str(source_key), str(src_id)
-
-    @staticmethod
-    def _source_key(
-        gid: str, source_key: str, src_id: str
-    ) -> tuple[str, str, str]:
-        return str(gid), str(source_key), str(src_id)
 
     def remember(
         self,
@@ -138,20 +131,13 @@ class MsgMap:
         source_key: str,
         src_id: str,
         record: Dict[str, Any],
-        source: Optional[Dict[str, Any]] = None,
     ) -> None:
         if not src_id or not record.get("message_id"):
             return
         bucket = self._data.setdefault(gid, OrderedDict())
-        key = self._key(source_key, src_id)
-        bucket.setdefault(key, []).append(record)
-        if source and source.get("message_id"):
-            self._sources[self._source_key(gid, source_key, src_id)] = dict(source)
+        bucket.setdefault(self._key(source_key, src_id), []).append(record)
         while len(bucket) > self.limit:
-            old_key, _ = bucket.popitem(last=False)
-            self._sources.pop(
-                self._source_key(gid, old_key[0], old_key[1]), None
-            )
+            bucket.popitem(last=False)
 
     def targets(
         self, gid: str, source_key: str, src_id: str
@@ -159,47 +145,6 @@ class MsgMap:
         return list(
             self._data.get(gid, {}).get(self._key(source_key, src_id), [])
         )
-
-    def source_record(
-        self, gid: str, source_key: str, src_id: str
-    ) -> Dict[str, Any]:
-        return dict(
-            self._sources.get(self._source_key(gid, source_key, src_id)) or {}
-        )
-
-    def update_source(
-        self,
-        gid: str,
-        source_key: str,
-        src_id: str,
-        new_record: Dict[str, Any],
-    ) -> None:
-        key = self._source_key(gid, source_key, src_id)
-        if key in self._sources and new_record.get("message_id"):
-            self._sources[key] = dict(new_record)
-
-    def origins_for_target(
-        self,
-        gid: str,
-        target_platform: str,
-        target_id: str,
-        message_id: str,
-    ) -> List[tuple[str, str]]:
-        """反向查找：某个已转发目标消息对应的来源消息键。"""
-        if not message_id:
-            return []
-        bucket = self._data.get(str(gid)) or {}
-        result: List[tuple[str, str]] = []
-        for (source_key, src_id), records in bucket.items():
-            for record in records:
-                if (
-                    str(record.get("platform") or "") == str(target_platform)
-                    and str(record.get("target_id") or "") == str(target_id)
-                    and str(record.get("message_id") or "") == str(message_id)
-                ):
-                    result.append((source_key, src_id))
-                    break
-        return result
 
     def replace_record(
         self,
@@ -228,17 +173,12 @@ class MsgMap:
         bucket = self._data.get(gid)
         if bucket:
             bucket.pop(self._key(source_key, src_id), None)
-        self._sources.pop(self._source_key(gid, source_key, src_id), None)
 
     def forget_group(self, gid: str) -> None:
-        gid = str(gid)
-        self._data.pop(gid, None)
-        for key in [k for k in self._sources if k[0] == gid]:
-            self._sources.pop(key, None)
+        self._data.pop(str(gid), None)
 
     def clear(self) -> None:
         self._data.clear()
-        self._sources.clear()
 
     @property
     def size(self) -> int:
@@ -393,14 +333,6 @@ class Relay:
         fallback = self._fallback_text(segments)
         self.stats["received"] += 1
         sent = 0
-        source_id = message_id or str(event.get_id() or "")
-        source_record = {
-            "platform": conv.source_platform,
-            "detail_type": conv.send_type or conv.receive_type,
-            "target_id": conv.target_id,
-            "account_id": conv.account_id,
-            "message_id": source_id,
-        }
         for endpoint in targets:
             delivery = await self.transport.send(
                 Target.from_endpoint(endpoint), segments, fallback
@@ -409,12 +341,9 @@ class Relay:
                 self.stats["failed"] += 1
                 continue
             sent += 1
+            source_id = message_id or str(event.get_id() or "")
             self.msgmap.remember(
-                group.gid,
-                conv.stable_key,
-                source_id,
-                delivery.as_record(),
-                source=source_record,
+                group.gid, conv.stable_key, source_id, delivery.as_record()
             )
             self.loop_guard.mark(
                 delivery.platform, delivery.target_id, delivery.message_id
@@ -721,58 +650,6 @@ class Relay:
             membership.gid, conv.stable_key, src_id
         )
         if not records:
-            # 目标平台上撤回的是本模块转发过去的消息（例如转发到云湖的
-            # 机器人消息被撤回）：反向找到原始消息与其它目标一并撤回。
-            origins = self.msgmap.origins_for_target(
-                membership.gid,
-                conv.source_platform,
-                conv.target_id,
-                src_id,
-            )
-            if not origins:
-                return
-            recalled_any = False
-            for origin_key, origin_id in origins:
-                source = self.msgmap.source_record(
-                    membership.gid, origin_key, origin_id
-                )
-                if source.get("message_id"):
-                    result = await self.transport.recall(
-                        Delivery.from_record(source)
-                    )
-                    if result.notice is not None:
-                        self.loop_guard.mark(
-                            result.notice.platform,
-                            result.notice.target_id,
-                            result.notice.message_id,
-                        )
-                    recalled_any = True
-                for record in self.msgmap.targets(
-                    membership.gid, origin_key, origin_id
-                ):
-                    if (
-                        str(record.get("platform") or "")
-                        == conv.source_platform
-                        and str(record.get("target_id") or "")
-                        == conv.target_id
-                        and str(record.get("message_id") or "") == src_id
-                    ):
-                        continue
-                    result = await self.transport.recall(
-                        Delivery.from_record(record)
-                    )
-                    if result.notice is not None:
-                        self.loop_guard.mark(
-                            result.notice.platform,
-                            result.notice.target_id,
-                            result.notice.message_id,
-                        )
-                    recalled_any = True
-                self.msgmap.forget(
-                    membership.gid, origin_key, origin_id
-                )
-            if recalled_any:
-                self.stats["recall"] += 1
             return
 
         for record in records:
@@ -804,75 +681,10 @@ class Relay:
         records = self.msgmap.targets(
             membership.gid, conv.stable_key, src_id
         )
-        origins = []
         if not records:
-            # 目标平台上编辑的是本模块转发过去的消息：反向定位原始消息
-            # 与其它转发目标并同步编辑。
-            origins = self.msgmap.origins_for_target(
-                membership.gid,
-                conv.source_platform,
-                conv.target_id,
-                src_id,
-            )
-            if not origins:
-                return
+            return
         text = self._edited_text(event, cfg)
         if not text:
-            return
-
-        if origins:
-            changed = False
-            for origin_key, origin_id in origins:
-                source = self.msgmap.source_record(
-                    membership.gid, origin_key, origin_id
-                )
-                if source.get("message_id"):
-                    result = await self.transport.edit(
-                        Delivery.from_record(source), text
-                    )
-                    if result.resent is not None:
-                        self.loop_guard.mark(
-                            result.resent.platform,
-                            result.resent.target_id,
-                            result.resent.message_id,
-                        )
-                        self.msgmap.update_source(
-                            membership.gid,
-                            origin_key,
-                            origin_id,
-                            result.resent.as_record(),
-                        )
-                    changed = True
-                for record in self.msgmap.targets(
-                    membership.gid, origin_key, origin_id
-                ):
-                    if (
-                        str(record.get("platform") or "")
-                        == conv.source_platform
-                        and str(record.get("target_id") or "")
-                        == conv.target_id
-                        and str(record.get("message_id") or "") == src_id
-                    ):
-                        continue
-                    result = await self.transport.edit(
-                        Delivery.from_record(record), text
-                    )
-                    if result.resent is not None:
-                        self.loop_guard.mark(
-                            result.resent.platform,
-                            result.resent.target_id,
-                            result.resent.message_id,
-                        )
-                        self.msgmap.replace_record(
-                            membership.gid,
-                            origin_key,
-                            origin_id,
-                            record,
-                            result.resent.as_record(),
-                        )
-                    changed = True
-            if changed:
-                self.stats["edit"] += 1
             return
 
         for record in records:

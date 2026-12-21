@@ -153,51 +153,45 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["file"], "https://example.com/a.png")
         self.assertEqual(data["filename"], "a.png")
 
-    async def test_matrix_recall_uses_redact_api_with_sanitized_reason(self):
-        class MatrixAdapter:
-            def __init__(self):
-                self.calls = []
+    async def test_matrix_recall_uses_send_recall_with_sanitized_reason(self):
+        class MatrixSend(FakeSend):
+            async def Recall(self, message_id, reason=""):
+                self.adapter.events.append(
+                    ("recall", message_id, reason)
+                )
+                return self.adapter.result
 
-            async def call_api(
-                self, endpoint, method="POST", _account_id=None, **params
-            ):
-                self.calls.append((endpoint, method, _account_id, params))
-                return {"status": "ok", "retcode": 0}
-
-        adapter = MatrixAdapter()
+        adapter = FakeAdapter()
+        adapter.Send = MatrixSend(adapter)
         transport = Transport(FakeSdk(adapter))
         delivery = Delivery("matrix", "group", "!room:example.org", "bot1", "$ev1")
         result = await transport.recall(
-            delivery, reason="https://secret.example/x\n撤回"
+            delivery, reason="https://secret.example/x\n@user:server 撤回"
         )
         self.assertTrue(result.recalled)
-        endpoint, method, account_id, params = adapter.calls[0]
-        self.assertEqual(method, "PUT")
-        self.assertEqual(account_id, "bot1")
-        self.assertIn("/rooms/!room:example.org/redact/$ev1/", endpoint)
-        self.assertEqual(params["reason"], "撤回")
-        self.assertNotIn("https://", params["reason"])
+        event = [e for e in adapter.events if e[0] == "recall"][0]
+        self.assertEqual(event[1], "$ev1")
+        self.assertEqual(event[2], "撤回")
+        self.assertNotIn("https://", event[2])
+        self.assertNotIn("@user", event[2])
 
-    async def test_matrix_recall_falls_back_to_api_delete_message(self):
-        class MatrixApi:
-            def __init__(self):
-                self.deleted = []
+    async def test_matrix_edit_uses_adapter_edit(self):
+        class MatrixSend(FakeSend):
+            async def Edit(self, message_id, text, content_type="text"):
+                self.adapter.events.append(
+                    ("edit", message_id, text, content_type)
+                )
+                return self.adapter.result
 
-            async def delete_message(self, message_id, reason=""):
-                self.deleted.append((message_id, reason))
-                return {"status": "ok", "retcode": 0}
-
-        class MatrixAdapter:
-            def __init__(self):
-                self.Api = MatrixApi()
-
-        adapter = MatrixAdapter()
+        adapter = FakeAdapter()
+        adapter.Send = MatrixSend(adapter)
         transport = Transport(FakeSdk(adapter))
-        delivery = Delivery("matrix", "group", "!room:example.org", "", "$ev2")
-        result = await transport.recall(delivery)
-        self.assertTrue(result.recalled)
-        self.assertEqual(adapter.Api.deleted[0][0], "$ev2")
-        self.assertTrue(adapter.Api.deleted[0][1])
+        delivery = Delivery("matrix", "group", "!room:example.org", "bot1", "$ev3")
+        result = await transport.edit(delivery, "new text")
+        self.assertTrue(result.edited)
+        event = [e for e in adapter.events if e[0] == "edit"][0]
+        self.assertEqual(event[1], "$ev3")
+        self.assertEqual(event[2], "new text")
 
 
 if __name__ == "__main__":
