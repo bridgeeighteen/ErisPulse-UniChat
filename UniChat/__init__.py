@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.9.1.post3"
+__version__ = "0.9.1.post4"
 
 __all__ = ["Main", "__version__"]
 
